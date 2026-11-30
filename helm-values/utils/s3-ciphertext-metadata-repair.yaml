@@ -22,8 +22,8 @@ imagePullSecrets:
   - name: registry-credentials
 
 image:
-  repository: hub.zama.org/zama-protocol/zama-ai/security-hub/infra/s5cmd
-  tag: "v2.3.0"
+  repository: hub.zama.org/zama-protocol/infra/s5cmd
+  tag: "v2.3.0@sha256:593a12019462b802bc3b5263b39df14bd8f89ea4da9fd1b60c5582795a41eaa9"
 
 serviceAccountName: s3-migrate
 
