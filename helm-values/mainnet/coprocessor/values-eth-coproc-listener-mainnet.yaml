@@ -1,6 +1,20 @@
-# Coprocessor Helm chart: 0.13.15
+# Coprocessor Helm chart: 0.13.36
+# Mainnet promotion target: v0.14.5; see README.md before rollout.
 
 commonConfig:
+  canonicalProtocolConfigChainId: "1"
+  env:
+    # Fleet-common activation height from terraform-coprocessor-modules (>= v0.4.10).
+    - name: FHEVM_BRANCH_ACTIVATION_BLOCK
+      valueFrom:
+        configMapKeyRef:
+          name: coprocessor-config
+          key: ETH_FHEVM_BRANCH_ACTIVATION_BLOCK
+    - name: CONFIDENTIAL_BRIDGE_ADDRESS
+      valueFrom:
+        configMapKeyRef:
+          name: eth-sc-addresses
+          key: confidential_bridge.address
   databaseUser:
     valueFrom:
       secretKeyRef:
@@ -29,7 +43,7 @@ hostContractConfigMap:
 hostListenerShared:
   image:
     name: hub.zama.org/zama-protocol/zama-ai/fhevm/coprocessor/host-listener
-    tag: v0.13.0
+    tag: "v0.14.5@sha256:8fc7015e707d9fc3149c9ff4843e15e1b94775a9cd0990de093a8799139149e5"
   replicas: 1
   args:
     serviceName: mainnet-coprocessor-host-listener
@@ -42,6 +56,7 @@ hostListenerShared:
     - --catchup-finalization-in-blocks=5
     - --log-level=INFO
     - --dependence-cross-block
+    - --confidential-bridge-address=$(CONFIDENTIAL_BRIDGE_ADDRESS)
     - --dependent-ops-max-per-chain=0
   ports:
     metrics: "9100"
@@ -77,16 +92,68 @@ hostListenerShared:
 hostListenerPollerShared:
   image:
     name: hub.zama.org/zama-protocol/zama-ai/fhevm/coprocessor/host-listener
-    tag: v0.13.0
+    tag: "v0.14.5@sha256:8fc7015e707d9fc3149c9ff4843e15e1b94775a9cd0990de093a8799139149e5"
   replicas: 1
   args:
     serviceName: mainnet-coprocessor-host-listener-poller
   extraArgs:
     - --log-level=INFO
     - --dependence-cross-block
+    - --confidential-bridge-address=$(CONFIDENTIAL_BRIDGE_ADDRESS)
     - --finality-lag=15
   ports:
     metrics: "9100"
+  serviceMonitor:
+    enabled: true
+  resources:
+    requests:
+      cpu: 1
+      memory: 2Gi
+    limits:
+      cpu: 1
+      memory: 2Gi
+  affinity:
+    nodeAffinity:
+      requiredDuringSchedulingIgnoredDuringExecution:
+        nodeSelectorTerms:
+          - matchExpressions:
+              - key: karpenter.sh/nodepool
+                operator: In
+                values:
+                  - zws-pool
+  tolerations:
+    - key: karpenter.sh/nodepool
+      effect: NoSchedule
+      operator: Equal
+      value: zws-pool
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+
+hostListenerCatchupOnlyShared:
+  image:
+    name: hub.zama.org/zama-protocol/zama-ai/fhevm/coprocessor/host-listener
+    tag: "v0.14.5@sha256:8fc7015e707d9fc3149c9ff4843e15e1b94775a9cd0990de093a8799139149e5"
+  replicas: 1
+  args:
+    serviceName: mainnet-coprocessor-host-listener-catchup-only
+  extraArgs:
+    - --initial-block-time=12
+    - --dependence-cache-size=10000
+    - --reorg-maximum-duration-in-blocks=50
+    - --catchup-finalization-in-blocks=5
+    - --log-level=INFO
+    - --dependence-cross-block
+    - --confidential-bridge-address=$(CONFIDENTIAL_BRIDGE_ADDRESS)
+    # Replays Ethereum from before the v0.14.7 host-contract upgrade so any
+    # fheMulDiv operations are ingested. 26493186 (2026-11-25 16:46:59 CET) is
+    # ~2h before the upgrade at 26493783. Remove once caught up.
+    - --start-at-block=26493186
+  ports:
+    metrics: "9100"
+    healthcheck: "8080"
   serviceMonitor:
     enabled: true
   resources:
@@ -138,10 +205,17 @@ chains:
       configMapKeyRef:
         name: eth-sc-addresses
         key: kms_generation.address
+    protocolConfigContractAddressValueFrom:
+      configMapKeyRef:
+        name: eth-sc-addresses
+        key: protocol_config.address
     hostListener:
       enabled: true
       useLegacyName: true
     hostListenerPoller:
+      enabled: true
+      useLegacyName: true
+    hostListenerCatchupOnly:
       enabled: true
       useLegacyName: true
 

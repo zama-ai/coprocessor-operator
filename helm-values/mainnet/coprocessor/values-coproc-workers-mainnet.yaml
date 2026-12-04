@@ -1,6 +1,8 @@
-# Coprocessor Helm chart: 0.13.3
+# Coprocessor Helm chart: 0.13.36
+# Mainnet promotion target: v0.14.5; see README.md before rollout.
 
 commonConfig:
+  canonicalProtocolConfigChainId: "1"
   databaseUser:
     valueFrom:
       secretKeyRef:
@@ -21,6 +23,11 @@ commonConfig:
     enabled: true
     endpoint: "http://k8s-monitoring-alloy-receiver.monitoring.svc.cluster.local:4317"
 
+bnbContractConfigMap:
+  enabled: false # Managed by the db-migration release in coproc.
+  name: bnb-sc-addresses
+  network: mainnet
+
 chains:
   - name: ethereum
     chainId: "1"
@@ -28,18 +35,32 @@ chains:
       configMapKeyRef:
         name: eth-sc-addresses
         key: acl.address
+    protocolConfigContractAddressValueFrom:
+      configMapKeyRef:
+        name: eth-sc-addresses
+        key: protocol_config.address
   - name: polygon
     chainId: "137"
     aclContractAddressValueFrom:
       configMapKeyRef:
         name: polygon-sc-addresses
         key: acl.address
+    protocolConfigContractAddressValueFrom:
+      configMapKeyRef:
+        name: polygon-sc-addresses
+        key: protocol_config.address
+  - name: bnb
+    chainId: "56"
+    aclContractAddressValueFrom:
+      configMapKeyRef:
+        name: bnb-sc-addresses
+        key: acl.address
 
 tfheWorker:
   enabled: true
   image:
     name: hub.zama.org/zama-protocol/zama-ai/fhevm/coprocessor/tfhe-worker
-    tag: v0.13.8
+    tag: "v0.14.5@sha256:1212ab97b0f834ddaba90bb506f62cbbd692ef799eb718f5e28a459876bb1694"
   replicas: 4
   # 55% target + default 10% tolerance: scale up above ~60.5%, down below ~49.5%.
   hpa:
@@ -116,7 +137,7 @@ zkProofWorker:
   enabled: true
   image:
     name: hub.zama.org/zama-protocol/zama-ai/fhevm/coprocessor/zkproof-worker
-    tag: v0.13.8
+    tag: "v0.14.5@sha256:3808a377136b5a967f84478552efb6916234b550484fde4d1cb387e52effa5b9"
   replicas: 1
   # 55% target + default 10% tolerance: scale up above ~60.5%, down below ~49.5%.
   hpa:
@@ -188,7 +209,7 @@ snsWorker:
   enabled: true
   image:
     name: hub.zama.org/zama-protocol/zama-ai/fhevm/coprocessor/sns-worker
-    tag: v0.13.8
+    tag: "v0.14.5@sha256:bd15fcdba4d114aa8129cbba86c738e7e46ac86bb67d54d61d029ec2a7f5ef01"
   replicas: 2
   # 55% target + default 10% tolerance: scale up above ~60.5%, down below ~49.5%.
   hpa:
@@ -224,7 +245,11 @@ snsWorker:
   disabledArgs:
     - metrics-addr
     - health-check-port
+    # v0.14 takes one bucket flag per ciphertext type (see extraArgs).
+    - bucket-name
   extraArgs:
+    - --bucket-name-ct64=$(S3_BUCKET_NAME)
+    - --bucket-name-ct128=$(S3_BUCKET_NAME)
     - --pg-listen-channels
     - event_pbs_computations
     - event_ciphertext_computed
@@ -244,6 +269,20 @@ snsWorker:
     - --cleanup-interval=1000000s
     - --liveness-threshold=70s
     - --log-level=INFO
+    # Background S3 ciphertext migration stays off on mainnet: on testnet it
+    # contended for database locks with the main work loop.
+    - --s3-migration=no
+    - --s3-migration-max-retries=120
+  # v0.14 signs ciphertext attestations with the coprocessor KMS key.
+  # terraform-coprocessor-modules creates the coprocessor-sns-worker ConfigMap
+  # and grants the sns-worker IRSA role KMS signing.
+  wallet:
+    enabled: true
+    awsKms:
+      enabled: true
+      configmap:
+        name: coprocessor-sns-worker
+        key: AWS_KEY_ID
   ports:
     metrics: "9100"
   serviceMonitor:
