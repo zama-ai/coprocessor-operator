@@ -1,0 +1,183 @@
+# Coprocessor Helm chart: 0.13.36
+# Mainnet promotion target: v0.14.5; see README.md before rollout.
+
+commonConfig:
+  canonicalProtocolConfigChainId: "1"
+  env:
+    # No FHEVM_BRANCH_ACTIVATION_BLOCK: it only gates branch tracking during a
+    # mixed v0.13/v0.14 rollout. BNB is new and every operator ingests it with
+    # v0.14 only, so the default (no gate) gives the same result everywhere.
+    - name: CONFIDENTIAL_BRIDGE_ADDRESS
+      valueFrom:
+        configMapKeyRef:
+          name: bnb-sc-addresses
+          key: confidential_bridge.address
+  databaseUser:
+    valueFrom:
+      secretKeyRef:
+        name: coprocessor-user-rds-credentials
+        key: username
+  databasePassword:
+    valueFrom:
+      secretKeyRef:
+        name: coprocessor-user-rds-credentials
+        key: password
+  databaseEndpoint:
+    valueFrom:
+      configMapKeyRef:
+        name: coprocessor-config
+        key: DATABASE_ENDPOINT
+  databaseUrl: "postgresql://$(DATABASE_USER):$(DATABASE_PASSWORD)@$(DATABASE_ENDPOINT)/coprocessor"
+  tracing:
+    enabled: true
+    endpoint: "http://k8s-monitoring-alloy-receiver.monitoring.svc.cluster.local:4317"
+
+bnbContractConfigMap:
+  enabled: true
+  name: bnb-sc-addresses
+  network: mainnet
+
+hostListenerShared:
+  image:
+    name: hub.zama.org/zama-protocol/zama-ai/fhevm/coprocessor/host-listener
+    tag: "v0.14.5@sha256:8fc7015e707d9fc3149c9ff4843e15e1b94775a9cd0990de093a8799139149e5"
+  replicas: 1
+  args:
+    serviceName: mainnet-coprocessor-host-listener-bnb
+  tracing:
+    service: mainnet-coprocessor-host-listener-bnb
+  extraArgs:
+    - --initial-block-time=3
+    - --catchup-finalization-in-blocks=20
+    - --dependence-cache-size=10000
+    - --reorg-maximum-duration-in-blocks=50
+    - --log-level=INFO
+    - --dependence-cross-block
+    - --confidential-bridge-address=$(CONFIDENTIAL_BRIDGE_ADDRESS)
+    - --dependent-ops-max-per-chain=0
+  ports:
+    metrics: "9100"
+  serviceMonitor:
+    enabled: true
+  resources:
+    requests:
+      cpu: 1
+      memory: 2Gi
+    limits:
+      cpu: 1
+      memory: 2Gi
+  affinity:
+    nodeAffinity:
+      requiredDuringSchedulingIgnoredDuringExecution:
+        nodeSelectorTerms:
+          - matchExpressions:
+              - key: karpenter.sh/nodepool
+                operator: In
+                values:
+                  - zws-pool
+  tolerations:
+    - key: karpenter.sh/nodepool
+      effect: NoSchedule
+      operator: Equal
+      value: zws-pool
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+
+hostListenerPollerShared:
+  image:
+    name: hub.zama.org/zama-protocol/zama-ai/fhevm/coprocessor/host-listener
+    tag: "v0.14.5@sha256:8fc7015e707d9fc3149c9ff4843e15e1b94775a9cd0990de093a8799139149e5"
+  replicas: 1
+  args:
+    serviceName: mainnet-coprocessor-host-listener-poller-bnb
+  tracing:
+    service: mainnet-coprocessor-host-listener-poller-bnb
+  extraArgs:
+    - --log-level=INFO
+    - --dependence-cross-block
+    - --confidential-bridge-address=$(CONFIDENTIAL_BRIDGE_ADDRESS)
+    # BSC finality: 20 confirmations, LayerZero's default for BSC (2026-12-01).
+    - --finality-lag=20
+    - --poll-interval-ms=1500
+    - --batch-size=1000
+    # Initial scan height if no poller state exists; an existing cursor wins.
+    # 135861426 (2026-11-26 15:19:07 CET) is ~2h before the v0.14.7 BSC host
+    # contracts were deployed at 135877416 (17:19:07 CET).
+    - --seed-start-block=135861426
+  ports:
+    metrics: "9100"
+  serviceMonitor:
+    enabled: true
+  resources:
+    requests:
+      cpu: 1
+      memory: 2Gi
+    limits:
+      cpu: 1
+      memory: 2Gi
+  affinity:
+    nodeAffinity:
+      requiredDuringSchedulingIgnoredDuringExecution:
+        nodeSelectorTerms:
+          - matchExpressions:
+              - key: karpenter.sh/nodepool
+                operator: In
+                values:
+                  - zws-pool
+  tolerations:
+    - key: karpenter.sh/nodepool
+      effect: NoSchedule
+      operator: Equal
+      value: zws-pool
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+
+chains:
+  - name: bnb
+    chainId: "56"
+    wsUrlValueFrom:
+      secretKeyRef:
+        name: rpc-credentials
+        key: bnb-rpc-ws-url
+    httpUrlValueFrom:
+      secretKeyRef:
+        name: rpc-credentials
+        key: bnb-rpc-url
+    aclContractAddressValueFrom:
+      configMapKeyRef:
+        name: bnb-sc-addresses
+        key: acl.address
+    fhevmExecutorContractAddressValueFrom:
+      configMapKeyRef:
+        name: bnb-sc-addresses
+        key: fhevm_executor.address
+    kmsGenerationContractAddress: "0x0000000000000000000000000000000000000000" # BNB is a non-canonical host, so it has no KMSGeneration.
+    protocolConfigContractAddressValueFrom:
+      configMapKeyRef:
+        name: bnb-sc-addresses
+        key: protocol_config.address
+    hostListener:
+      enabled: true
+      useLegacyName: true
+    hostListenerPoller:
+      enabled: true
+      useLegacyName: true
+
+dbMigration:
+  enabled: false
+gwListener:
+  enabled: false
+tfheWorker:
+  enabled: false
+zkProofWorker:
+  enabled: false
+snsWorker:
+  enabled: false
+txSender:
+  enabled: false
