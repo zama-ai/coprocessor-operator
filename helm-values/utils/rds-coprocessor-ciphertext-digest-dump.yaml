@@ -62,7 +62,8 @@ initContainers:
         -- to the newest row in the snapshot, not to the current time.
         -- In v0.14 the sns-worker sets both digests only after the S3 upload,
         -- so both digests set means uploaded. s3_format_version is not used:
-        -- some uploaded legacy rows still have it NULL.
+        -- some uploaded legacy rows still have it NULL. Rows not yet sent to
+        -- the gateway are kept: operators import every row as sent.
         CREATE TABLE public.ciphertext_digest_seed AS
         WITH cutoff AS (
           SELECT MAX(created_at) - (:'cutoff_age')::interval AS ts
@@ -81,8 +82,7 @@ initContainers:
         FROM public.ciphertext_digest d, cutoff
         WHERE d.created_at < cutoff.ts
           AND d.ciphertext IS NOT NULL
-          AND d.ciphertext128 IS NOT NULL
-          AND d.txn_is_sent;
+          AND d.ciphertext128 IS NOT NULL;
 
         ALTER TABLE public.ciphertext_digest_seed ADD PRIMARY KEY (seed_id);
 
@@ -102,12 +102,6 @@ initContainers:
             WHERE d.created_at < cutoff.ts
               AND (d.ciphertext IS NULL OR d.ciphertext128 IS NULL)
           ) AS skipped_no_digest,
-          COUNT(*) FILTER (
-            WHERE d.created_at < cutoff.ts
-              AND d.ciphertext IS NOT NULL
-              AND d.ciphertext128 IS NOT NULL
-              AND NOT d.txn_is_sent
-          ) AS skipped_not_sent,
           (SELECT COUNT(*) FROM public.ciphertext_digest_seed) AS seed_rows
         FROM public.ciphertext_digest d, cutoff;
 
@@ -150,8 +144,9 @@ initContainers:
       - name: DATABASE_SSLMODE
         value: "require"
       # Rows created within this interval of the newest row are left out.
+      # Keep it longer than an operator's SNS backlog.
       - name: SEED_CUTOFF_AGE
-        value: "1 hour"
+        value: "6 hours"
       - name: DATABASE_USERNAME
         valueFrom:
           secretKeyRef:
