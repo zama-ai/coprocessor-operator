@@ -1,0 +1,192 @@
+# NOTE: This job is meant to be run on a live Zama cluster (e.g. testnet,
+# mainnet), where the database-credentials secret and network access to the
+# snapshot-restore RDS exist. Point DATABASE_HOST at a snapshot-restore
+# copy of the coprocessor DB — never at the live database itself.
+#
+# Builds the ciphertext_digest seed that operators load with
+# rds-coprocessor-ciphertext-digest-restore.yaml. The job copies settled rows
+# into a staging table (public.ciphertext_digest_seed) on the snapshot copy,
+# dumps only that table, and uploads it to S3.
+
+fullnameOverride: coprocessor-ciphertext-digest-dump
+
+imagePullSecrets:
+  - name: registry-credentials
+
+serviceAccountName: s3-dump
+
+image:
+  repository: hub.zama.org/zama-protocol/zama.ai/aws-cli
+  tag: "2.30-dev"
+
+persistentVolumeClaim:
+  enabled: true
+  name: coproc-ciphertext-digest-dump-scratch
+  accessModes:
+    - ReadWriteOnce
+  size: 50Gi
+
+podSecurityContext:
+  fsGroup: 1000
+
+initContainers:
+  - name: pg-dump
+    image:
+      repository: hub.zama.org/zama-protocol/zama.ai/postgres
+      tag: "18-dev"
+    command: ["/bin/sh", "-c"]
+    args:
+      - |
+        set -euo pipefail
+
+        : "${DATABASE_HOST:?DATABASE_HOST must be set to a snapshot-restore database}"
+        : "${DATABASE_PORT:?DATABASE_PORT must be set}"
+        : "${DATABASE_NAME:?DATABASE_NAME must be set}"
+        : "${DATABASE_SSLMODE:?DATABASE_SSLMODE must be set}"
+        : "${DATABASE_USERNAME:?DATABASE_USERNAME must be set}"
+        : "${PGPASSWORD:?PGPASSWORD must be set}"
+        : "${SEED_CUTOFF_AGE:?SEED_CUTOFF_AGE must be set}"
+
+        export PGSSLMODE="$DATABASE_SSLMODE"
+        DATABASE_CONNECTION="host=$DATABASE_HOST port=$DATABASE_PORT user=$DATABASE_USERNAME dbname=$DATABASE_NAME sslmode=$DATABASE_SSLMODE"
+
+        echo "Building public.ciphertext_digest_seed on $DATABASE_HOST..."
+        psql "$DATABASE_CONNECTION" \
+          -v ON_ERROR_STOP=1 \
+          -v cutoff_age="$SEED_CUTOFF_AGE" <<'EOSQL'
+
+        DROP TABLE IF EXISTS public.ciphertext_digest_seed;
+
+        -- Keep only settled rows. Rows newer than the cutoff may still be in
+        -- flight at snapshot time, so they are left out. The cutoff is relative
+        -- to the newest row in the snapshot, not to the current time.
+        CREATE TABLE public.ciphertext_digest_seed AS
+        WITH cutoff AS (
+          SELECT MAX(created_at) - (:'cutoff_age')::interval AS ts
+          FROM public.ciphertext_digest
+        )
+        SELECT
+          ROW_NUMBER() OVER (ORDER BY d.handle) AS seed_id,
+          d.handle,
+          d.host_chain_id,
+          d.key_id_gw,
+          d.ciphertext,
+          d.ciphertext128,
+          d.ciphertext128_format,
+          d.transaction_id,
+          d.created_at
+        FROM public.ciphertext_digest d, cutoff
+        WHERE d.created_at < cutoff.ts
+          AND d.ciphertext IS NOT NULL
+          AND d.ciphertext128 IS NOT NULL
+          AND d.txn_is_sent
+          AND d.s3_format_version IS NOT NULL;
+
+        ALTER TABLE public.ciphertext_digest_seed ADD PRIMARY KEY (seed_id);
+
+        -- Summary for the run log.
+        SELECT
+          (SELECT COUNT(*) FROM public.ciphertext_digest) AS source_rows,
+          COUNT(*) AS seed_rows,
+          MIN(created_at) AS seed_oldest,
+          MAX(created_at) AS seed_newest
+        FROM public.ciphertext_digest_seed;
+
+        SELECT host_chain_id, COUNT(*) AS seed_rows
+        FROM public.ciphertext_digest_seed
+        GROUP BY host_chain_id
+        ORDER BY host_chain_id;
+
+        EOSQL
+
+        echo "Dumping public.ciphertext_digest_seed to /dump/ciphertext_digest_seed_dir..."
+        rm -rf /dump/ciphertext_digest_seed_dir
+        pg_dump \
+          --host="$DATABASE_HOST" \
+          --port="$DATABASE_PORT" \
+          --username="$DATABASE_USERNAME" \
+          --dbname="$DATABASE_NAME" \
+          --format=directory \
+          --no-owner \
+          --no-privileges \
+          --table=public.ciphertext_digest_seed \
+          --file=/dump/ciphertext_digest_seed_dir
+
+        # pg_dump creates directory-format dumps with owner-only permissions.
+        # Grant the Pod fsGroup read/traverse access for the uploader container.
+        chmod -R g+rX /dump/ciphertext_digest_seed_dir
+
+        echo "Dump complete ✅"
+    env:
+      - name: DATABASE_HOST
+        value: "" # CHANGE ME: only use a snapshot-restore database
+      - name: DATABASE_PORT
+        value: "5432"
+      - name: DATABASE_NAME
+        value: "coprocessor"
+      - name: DATABASE_SSLMODE
+        value: "require"
+      # Rows created within this interval of the newest row are left out.
+      - name: SEED_CUTOFF_AGE
+        value: "1 hour"
+      - name: DATABASE_USERNAME
+        valueFrom:
+          secretKeyRef:
+            name: database-credentials
+            key: username
+      - name: PGPASSWORD
+        valueFrom:
+          secretKeyRef:
+            name: database-credentials
+            key: password
+    resources:
+      requests:
+        cpu: "1"
+        memory: 2Gi
+      limits:
+        cpu: "2"
+        memory: 4Gi
+    volumeMounts:
+      - name: dump
+        mountPath: /dump
+
+job:
+  enabled: true
+  ttlSecondsAfterFinished: 600
+  backoffLimit: 1
+  restartPolicy: Never
+  command:
+    - /bin/sh
+    - -c
+  args:
+    - |
+      set -euo pipefail
+
+      : "${S3_DUMP_URI:?S3_DUMP_URI must be set}"
+      : "${AWS_DEFAULT_REGION:?AWS_DEFAULT_REGION must be set}"
+
+      if [ ! -r /dump/ciphertext_digest_seed_dir/toc.dat ]; then
+        echo "Dump directory is missing or unreadable" >&2
+        exit 1
+      fi
+
+      echo "Uploading dump to $S3_DUMP_URI..."
+
+      aws s3 cp --no-progress /dump/ciphertext_digest_seed_dir "$S3_DUMP_URI" --recursive
+
+      echo "Upload complete ✅"
+
+env:
+  - name: S3_DUMP_URI
+    value: "" # CHANGE ME: S3 URI for the dump directory, e.g. s3://<bucket>/ciphertext-digest/v1/
+  - name: AWS_DEFAULT_REGION
+    value: "" # CHANGE ME: AWS region containing the destination bucket
+
+volumes:
+  - name: dump
+    persistentVolumeClaim:
+      claimName: coproc-ciphertext-digest-dump-scratch
+
+volumeMounts:
+  - name: dump
+    mountPath: /dump

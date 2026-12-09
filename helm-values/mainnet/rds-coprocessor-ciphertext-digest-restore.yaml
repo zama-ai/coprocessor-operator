@@ -1,0 +1,248 @@
+# Seeds public.ciphertext_digest with historical digests published by Zama.
+#
+# Run after the coprocessor database is migrated to v0.14.10. The coprocessor
+# can keep running: the job never truncates or updates existing rows. It loads
+# the dump into a staging table (public.ciphertext_digest_seed), then merges it
+# in small batches with ON CONFLICT (handle) DO NOTHING. A batch that hits a
+# lock timeout or deadlock is retried, and rerunning the whole job is safe.
+#
+# Each inserted row is mirrored into ciphertext_digest_branch by the existing
+# mirror_ciphertext_digest_branchless trigger, so that table is not loaded here.
+
+fullnameOverride: coprocessor-ciphertext-digest-restore
+
+imagePullSecrets:
+  - name: registry-credentials
+
+serviceAccountName: db-admin
+
+image:
+  repository: hub.zama.org/zama-protocol/zama.ai/postgres
+  tag: "18-dev"
+
+env:
+  # Rows merged per transaction. Smaller batches hold fewer locks.
+  - name: BATCH_SIZE
+    value: "2000"
+  # Pause between batches to limit load on the database.
+  - name: BATCH_PAUSE_SECONDS
+    value: "1"
+  # Attempts per batch before the job fails.
+  - name: MAX_BATCH_ATTEMPTS
+    value: "5"
+
+persistentVolumeClaim:
+  enabled: true
+  name: coproc-ciphertext-digest-restore-dump
+  storageClassName: gp3
+  accessModes:
+    - ReadWriteOnce
+  size: 20Gi
+
+podSecurityContext:
+  fsGroup: 1000
+
+job:
+  enabled: true
+  ttlSecondsAfterFinished: 600
+  backoffLimit: 1
+  restartPolicy: Never
+  command:
+    - /bin/sh
+    - -c
+  args:
+    - |
+      set -euo pipefail
+
+      MASTER_USER=$(jq -r '.username' /shared/rds-master.json)
+      MASTER_PASS=$(jq -r '.password' /shared/rds-master.json)
+
+      : "${BATCH_SIZE:?BATCH_SIZE must be set}"
+      : "${BATCH_PAUSE_SECONDS:?BATCH_PAUSE_SECONDS must be set}"
+      : "${MAX_BATCH_ATTEMPTS:?MAX_BATCH_ATTEMPTS must be set}"
+
+      export PGPASSWORD="$MASTER_PASS"
+      export PGSSLMODE=require
+      DATABASE_CONNECTION="host=coprocessor-database.coproc.svc.cluster.local port=5432 user=$MASTER_USER dbname=coprocessor sslmode=require"
+
+      if [ ! -r /dump/ciphertext_digest_seed_dir/toc.dat ]; then
+        echo "Dump directory is missing or unreadable" >&2
+        exit 1
+      fi
+
+      echo "Loading dump into staging table public.ciphertext_digest_seed..."
+      psql "$DATABASE_CONNECTION" -v ON_ERROR_STOP=1 \
+        -c 'DROP TABLE IF EXISTS public.ciphertext_digest_seed'
+      pg_restore \
+        --host=coprocessor-database.coproc.svc.cluster.local \
+        --port=5432 \
+        --username="$MASTER_USER" \
+        --dbname=coprocessor \
+        --no-owner \
+        --no-privileges \
+        --exit-on-error \
+        --verbose \
+        /dump/ciphertext_digest_seed_dir/
+
+      SEED_ROWS=$(psql "$DATABASE_CONNECTION" -v ON_ERROR_STOP=1 -tA \
+        -c 'SELECT COALESCE(MAX(seed_id), 0) FROM public.ciphertext_digest_seed')
+      echo "Seed rows: $SEED_ROWS"
+
+      echo "Merging into public.ciphertext_digest in batches of $BATCH_SIZE..."
+      inserted_total=0
+      lo=0
+      while [ "$lo" -lt "$SEED_ROWS" ]; do
+        hi=$((lo + BATCH_SIZE))
+        attempt=1
+        while :; do
+          if inserted=$(psql "$DATABASE_CONNECTION" -v ON_ERROR_STOP=1 -qtA \
+            -v lo="$lo" -v hi="$hi" <<'SQL'
+      SET lock_timeout = '5s';
+      WITH inserted AS (
+        INSERT INTO public.ciphertext_digest (
+          handle,
+          host_chain_id,
+          key_id_gw,
+          ciphertext,
+          ciphertext128,
+          ciphertext128_format,
+          transaction_id,
+          created_at,
+          txn_is_sent,
+          s3_format_version
+        )
+        SELECT
+          handle,
+          host_chain_id,
+          key_id_gw,
+          ciphertext,
+          ciphertext128,
+          ciphertext128_format,
+          transaction_id,
+          created_at,
+          TRUE, -- already settled on the gateway: never resend
+          0     -- initial S3 object format: the S3 migration picks it up
+        FROM public.ciphertext_digest_seed
+        WHERE seed_id > :lo AND seed_id <= :hi
+        ORDER BY handle
+        ON CONFLICT (handle) DO NOTHING
+        RETURNING 1
+      )
+      SELECT COUNT(*) FROM inserted;
+      SQL
+          ); then
+            break
+          fi
+          if [ "$attempt" -ge "$MAX_BATCH_ATTEMPTS" ]; then
+            echo "Batch seed_id $lo..$hi failed $attempt times, giving up." >&2
+            echo "Rerunning the job is safe: merged rows are skipped." >&2
+            exit 1
+          fi
+          echo "Batch seed_id $lo..$hi failed (attempt $attempt), retrying..."
+          attempt=$((attempt + 1))
+          sleep $((attempt * 5))
+        done
+        inserted_total=$((inserted_total + inserted))
+        echo "seed_id $lo..$hi: inserted $inserted (total $inserted_total, seed rows $SEED_ROWS)"
+        lo=$hi
+        sleep "$BATCH_PAUSE_SECONDS"
+      done
+
+      echo "Verifying..."
+      psql "$DATABASE_CONNECTION" -v ON_ERROR_STOP=1 <<'SQL'
+      SELECT
+        COUNT(*) FILTER (WHERE d.handle IS NULL) AS missing,
+        COUNT(*) FILTER (
+          WHERE d.handle IS NOT NULL
+            AND (d.ciphertext IS DISTINCT FROM s.ciphertext
+                 OR d.ciphertext128 IS DISTINCT FROM s.ciphertext128)
+        ) AS digest_mismatch
+      FROM public.ciphertext_digest_seed s
+      LEFT JOIN public.ciphertext_digest d ON d.handle = s.handle;
+      SQL
+
+      MISSING=$(psql "$DATABASE_CONNECTION" -v ON_ERROR_STOP=1 -tA <<'SQL'
+      SELECT COUNT(*)
+      FROM public.ciphertext_digest_seed s
+      WHERE NOT EXISTS (
+        SELECT 1 FROM public.ciphertext_digest d WHERE d.handle = s.handle
+      );
+      SQL
+      )
+      if [ "$MISSING" -ne 0 ]; then
+        echo "$MISSING seed rows are missing from ciphertext_digest; keeping the staging table." >&2
+        exit 1
+      fi
+
+      psql "$DATABASE_CONNECTION" -v ON_ERROR_STOP=1 \
+        -c 'DROP TABLE public.ciphertext_digest_seed'
+
+      echo "Restore complete ✅ ($inserted_total rows inserted)"
+
+initContainers:
+  - name: fetch-rds-secret
+    image:
+      repository: hub.zama.org/zama-protocol/zama.ai/aws-cli
+      tag: "2.30-dev"
+    command: ["/bin/sh", "-c"]
+    args:
+      - |
+        aws secretsmanager get-secret-value \
+          --secret-id "$RDS_ADMIN_SECRET_ID" \
+          --query SecretString \
+          --output text > /shared/rds-master.json
+    env:
+      - name: RDS_ADMIN_SECRET_ID
+        valueFrom:
+          configMapKeyRef:
+            name: db-admin-config
+            key: "RDS_ADMIN_SECRET_ID"
+    volumeMounts:
+      - name: shared-creds
+        mountPath: /shared
+
+  - name: download-dump
+    image:
+      repository: hub.zama.org/zama-protocol/zama.ai/aws-cli
+      tag: "2.30-dev"
+    command: ["/bin/sh", "-c"]
+    args:
+      - |
+        mkdir -p /dump/ciphertext_digest_seed_dir
+        aws s3 sync --no-progress "$S3_DUMP_URI" /dump/ciphertext_digest_seed_dir/
+    env:
+      - name: S3_DUMP_URI
+        value: "s3://zama-mainnet-coprocessor-table-dump/ciphertext-digest/v1/"
+    volumeMounts:
+      - name: dump
+        mountPath: /dump
+
+volumes:
+  - name: shared-creds
+    emptyDir:
+      medium: Memory
+  - name: dump
+    persistentVolumeClaim:
+      claimName: coproc-ciphertext-digest-restore-dump
+
+volumeMounts:
+  - name: shared-creds
+    mountPath: /shared
+  - name: dump
+    mountPath: /dump
+
+affinity:
+  nodeAffinity:
+    requiredDuringSchedulingIgnoredDuringExecution:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: karpenter.sh/nodepool
+              operator: In
+              values:
+                - zws-pool
+
+tolerations:
+  - key: karpenter.sh/nodepool
+    effect: NoSchedule
+    operator: Equal
+    value: zws-pool
