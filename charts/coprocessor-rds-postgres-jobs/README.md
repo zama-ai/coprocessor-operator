@@ -9,6 +9,8 @@ This chart renders a single Kubernetes Job gated by `job.enabled`. It is designe
 Current operations:
 
 * **coprocessor-db-user-setup** — creates/updates the `coprocessor_user` and `postgres_exporter` roles with correct grants
+* **coprocessor-ciphertext-digest-dump** — (Zama only) dumps settled `ciphertext_digest` rows from a snapshot-restore copy to S3 ([values](../../helm-values/utils/rds-coprocessor-ciphertext-digest-dump.yaml))
+* **coprocessor-ciphertext-digest-restore** — seeds `ciphertext_digest` with that dump, in batches and without stopping the coprocessor ([testnet](../../helm-values/testnet/rds-coprocessor-ciphertext-digest-restore.yaml), [mainnet](../../helm-values/mainnet/rds-coprocessor-ciphertext-digest-restore.yaml))
 
 Planned operations (disabled, for future releases):
 

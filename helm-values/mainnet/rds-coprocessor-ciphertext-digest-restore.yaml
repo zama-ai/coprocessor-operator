@@ -1,0 +1,358 @@
+# Seeds public.ciphertext_digest with historical digests published by Zama.
+#
+# Run after the coprocessor database is migrated to v0.14.10, which includes
+# migration 20261203120000: rows inserted as sent and in S3 format 0, as this
+# job inserts them, skip the digest-branch mirror trigger and its advisory
+# locks. The job checks for it and refuses to run without it.
+#
+# The coprocessor can keep running: the job never truncates or updates
+# existing rows. It loads the dump into a staging table
+# (public.ciphertext_digest_seed), then merges it in small batches, each in its
+# own short transaction, with ON CONFLICT (handle) DO NOTHING. It skips:
+#   - handles already in ciphertext_digest;
+#   - handles still in ciphertexts128, which this coprocessor is processing;
+#   - rows created at or after CREATED_BEFORE. By default that is when this
+#     database got the v0.14 schema (migration 20260526090000) minus
+#     CREATED_MARGIN: this coprocessor uploaded later handles itself, in the
+#     current S3 format.
+# A batch that fails (lock timeout, deadlock) is retried in the next pass.
+# Rerunning the job is safe.
+#
+# Imported rows get txn_is_sent = TRUE, so the transaction sender never sends
+# them, and s3_format_version = 0, so the sns-worker S3 migration re-signs and
+# republishes them. Run this job with S3 migration set to `no`. Then run the
+# sns-worker once in `dry-run` mode to check that no imported handle lacks a
+# source object, and switch to `before` or `concurrent`.
+
+fullnameOverride: coprocessor-ciphertext-digest-restore
+
+imagePullSecrets:
+  - name: registry-credentials
+
+serviceAccountName: db-admin
+
+image:
+  repository: hub.zama.org/zama-protocol/zama.ai/postgres
+  tag: "18-dev"
+
+env:
+  # Rows merged per transaction.
+  - name: BATCH_SIZE
+    value: "200"
+  # Pause between batches, in seconds, to limit load on the database.
+  - name: BATCH_PAUSE_SECONDS
+    value: "0.2"
+  # Passes over the rows still to import before the job fails.
+  - name: MAX_PASSES
+    value: "5"
+  # Only rows created before this time (UTC, as 'YYYY-MM-DD HH:MM') are
+  # imported. Leave empty to use the time this database got the v0.14 schema
+  # minus CREATED_MARGIN.
+  - name: CREATED_BEFORE
+    value: ""
+  - name: CREATED_MARGIN
+    value: "6 hours"
+
+persistentVolumeClaim:
+  enabled: true
+  name: coproc-ciphertext-digest-restore-dump
+  storageClassName: gp3
+  accessModes:
+    - ReadWriteOnce
+  size: 20Gi
+
+podSecurityContext:
+  fsGroup: 1000
+
+job:
+  enabled: true
+  ttlSecondsAfterFinished: 600
+  backoffLimit: 1
+  restartPolicy: Never
+  command:
+    - /bin/sh
+    - -c
+  args:
+    - |
+      set -euo pipefail
+
+      MASTER_USER=$(jq -r '.username' /shared/rds-master.json)
+      MASTER_PASS=$(jq -r '.password' /shared/rds-master.json)
+
+      : "${BATCH_SIZE:?BATCH_SIZE must be set}"
+      : "${BATCH_PAUSE_SECONDS:?BATCH_PAUSE_SECONDS must be set}"
+      : "${MAX_PASSES:?MAX_PASSES must be set}"
+      : "${CREATED_MARGIN:?CREATED_MARGIN must be set}"
+
+      export PGPASSWORD="$MASTER_PASS"
+      export PGSSLMODE=require
+      DATABASE_CONNECTION="host=coprocessor-database.coproc.svc.cluster.local port=5432 user=$MASTER_USER dbname=coprocessor sslmode=require"
+
+      if [ ! -r /dump/ciphertext_digest_seed_dir/toc.dat ]; then
+        echo "Dump directory is missing or unreadable" >&2
+        exit 1
+      fi
+
+      # Imported rows must skip the digest-branch mirror trigger: it takes one
+      # of 256 per-chain advisory locks per row, which the coprocessor workers
+      # also need. Migration 20261203120000 adds the WHEN condition that skips
+      # rows inserted as sent and in S3 format 0.
+      TRIGGERS=$(psql "$DATABASE_CONNECTION" -v ON_ERROR_STOP=1 -tA <<'SQL'
+      SELECT COALESCE(string_agg(tgname, ', '), '')
+      FROM pg_trigger
+      WHERE tgrelid = 'public.ciphertext_digest'::regclass
+        AND NOT tgisinternal
+        AND tgenabled <> 'D'
+        AND (tgtype & 4) <> 0 -- INSERT triggers
+        AND pg_get_triggerdef(oid) NOT LIKE
+          '%WHEN (((new.s3_format_version IS DISTINCT FROM 0) OR (NOT new.txn_is_sent)))%';
+      SQL
+      )
+      if [ -n "$TRIGGERS" ]; then
+        echo "INSERT trigger(s) on public.ciphertext_digest would fire for every imported row: $TRIGGERS" >&2
+        echo "Migrate the database to v0.14.10 (migration 20261203120000) first." >&2
+        exit 1
+      fi
+
+      if [ -z "${CREATED_BEFORE:-}" ]; then
+        CREATED_BEFORE=$(psql "$DATABASE_CONNECTION" -v ON_ERROR_STOP=1 -tA \
+          -v margin="$CREATED_MARGIN" <<'SQL'
+      SELECT ((installed_on AT TIME ZONE 'UTC') - :'margin'::interval)::timestamp(0)
+      FROM public._sqlx_migrations
+      WHERE version = 20260526090000;
+      SQL
+        )
+      fi
+      : "${CREATED_BEFORE:?migration 20260526090000 not found: set CREATED_BEFORE}"
+      echo "Importing rows created before $CREATED_BEFORE (UTC)"
+
+      echo "Loading dump into staging table public.ciphertext_digest_seed..."
+      psql "$DATABASE_CONNECTION" -v ON_ERROR_STOP=1 \
+        -c 'DROP TABLE IF EXISTS public.ciphertext_digest_seed CASCADE'
+      pg_restore \
+        --host=coprocessor-database.coproc.svc.cluster.local \
+        --port=5432 \
+        --username="$MASTER_USER" \
+        --dbname=coprocessor \
+        --no-owner \
+        --no-privileges \
+        --exit-on-error \
+        --verbose \
+        /dump/ciphertext_digest_seed_dir/
+
+      # The rows still to import. Every step below reads this view, so they
+      # all apply the same rules.
+      psql "$DATABASE_CONNECTION" -v ON_ERROR_STOP=1 -q \
+        -v created_before="$CREATED_BEFORE" <<'SQL'
+      ANALYZE public.ciphertext_digest_seed;
+
+      CREATE VIEW public.ciphertext_digest_seed_todo AS
+      SELECT s.*
+      FROM public.ciphertext_digest_seed s
+      WHERE s.created_at < :'created_before'::timestamp
+        AND NOT EXISTS (
+          SELECT 1 FROM public.ciphertext_digest d WHERE d.handle = s.handle
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM public.ciphertexts128 c WHERE c.handle = s.handle
+        );
+      SQL
+
+      psql "$DATABASE_CONNECTION" -v ON_ERROR_STOP=1 \
+        -v created_before="$CREATED_BEFORE" <<'SQL'
+      SELECT
+        COUNT(*) AS seed_rows,
+        COUNT(*) FILTER (WHERE NOT in_scope) AS out_of_scope,
+        COUNT(*) FILTER (WHERE in_scope AND present) AS already_present,
+        COUNT(*) FILTER (WHERE in_scope AND NOT present AND in_flight) AS in_flight,
+        COUNT(*) FILTER (WHERE in_scope AND NOT present AND NOT in_flight) AS to_import
+      FROM (
+        SELECT
+          s.created_at < :'created_before'::timestamp AS in_scope,
+          EXISTS (
+            SELECT 1 FROM public.ciphertext_digest d WHERE d.handle = s.handle
+          ) AS present,
+          EXISTS (
+            SELECT 1 FROM public.ciphertexts128 c WHERE c.handle = s.handle
+          ) AS in_flight
+        FROM public.ciphertext_digest_seed s
+      ) t;
+      SQL
+
+      pass=1
+      while :; do
+        echo "Merge pass $pass: batches of $BATCH_SIZE rows..."
+        # One session per pass. Each generated statement commits on its own;
+        # with ON_ERROR_STOP off, a batch that fails is logged and skipped.
+        if ! psql "$DATABASE_CONNECTION" -q -tA \
+          -v batch_size="$BATCH_SIZE" \
+          -v pause_seconds="$BATCH_PAUSE_SECONDS" <<'SQL'
+      \set ON_ERROR_STOP on
+
+      -- Bound waits on rows the workers are writing; retry in the next pass.
+      SET lock_timeout = '2s';
+
+      CREATE FUNCTION pg_temp.merge_seed_batch(lo BIGINT, hi BIGINT)
+      RETURNS BIGINT
+      LANGUAGE sql
+      AS $fn$
+        WITH inserted AS (
+          INSERT INTO public.ciphertext_digest (
+            handle,
+            host_chain_id,
+            key_id_gw,
+            ciphertext,
+            ciphertext128,
+            ciphertext128_format,
+            transaction_id,
+            created_at,
+            txn_is_sent,
+            s3_format_version
+          )
+          SELECT
+            handle,
+            host_chain_id,
+            key_id_gw,
+            ciphertext,
+            ciphertext128,
+            ciphertext128_format,
+            transaction_id,
+            created_at,
+            TRUE, -- already settled on the gateway: never resend
+            0     -- re-signed by this coprocessor's S3 migration
+          FROM public.ciphertext_digest_seed_todo
+          WHERE seed_id > lo AND seed_id <= hi
+          ORDER BY handle
+          ON CONFLICT (handle) DO NOTHING
+          RETURNING 1
+        )
+        SELECT COUNT(*) FROM inserted;
+      $fn$;
+
+      \set ON_ERROR_STOP off
+
+      -- One merge statement and one pause per batch with rows still to import.
+      SELECT
+        format(
+          'SELECT %L || pg_temp.merge_seed_batch(%s, %s)',
+          format('seed_id %s..%s: inserted ', lo, lo + :batch_size),
+          lo,
+          lo + :batch_size
+        ),
+        format('DO $pause$ BEGIN PERFORM pg_sleep(%s); END $pause$', :pause_seconds)
+      FROM (
+        SELECT DISTINCT (seed_id - 1) / :batch_size * :batch_size AS lo
+        FROM public.ciphertext_digest_seed_todo
+      ) batches
+      ORDER BY lo
+      \gexec
+      SQL
+        then
+          echo "Merge pass $pass ended early." >&2
+        fi
+
+        REMAINING=$(psql "$DATABASE_CONNECTION" -v ON_ERROR_STOP=1 -tA \
+          -c 'SELECT COUNT(*) FROM public.ciphertext_digest_seed_todo')
+        echo "Merge pass $pass done: $REMAINING rows still to import."
+
+        if [ "$REMAINING" -eq 0 ]; then
+          break
+        fi
+        if [ "$pass" -ge "$MAX_PASSES" ]; then
+          echo "$REMAINING rows still to import after $pass passes; keeping the staging table." >&2
+          echo "Rerunning the job is safe: it only retries the rows still to import." >&2
+          exit 1
+        fi
+        pass=$((pass + 1))
+        sleep 30
+      done
+
+      # Rows this coprocessor already had are kept as they are. A different
+      # digest there means it disagrees with Zama on that handle.
+      MISMATCH=$(psql "$DATABASE_CONNECTION" -v ON_ERROR_STOP=1 -tA <<'SQL'
+      SELECT COUNT(*)
+      FROM public.ciphertext_digest_seed s
+      JOIN public.ciphertext_digest d ON d.handle = s.handle
+      WHERE (d.ciphertext IS NOT NULL AND d.ciphertext <> s.ciphertext)
+         OR (d.ciphertext128 IS NOT NULL AND d.ciphertext128 <> s.ciphertext128);
+      SQL
+      )
+      if [ "$MISMATCH" -ne 0 ]; then
+        echo "WARNING: $MISMATCH existing rows have a different digest than Zama's seed. Report this to Zama." >&2
+      fi
+
+      psql "$DATABASE_CONNECTION" -v ON_ERROR_STOP=1 \
+        -c 'DROP VIEW public.ciphertext_digest_seed_todo' \
+        -c 'DROP TABLE public.ciphertext_digest_seed'
+
+      echo "Restore complete ✅"
+      echo "The sns-worker S3 migration picks the imported rows up by itself only in"
+      echo "concurrent mode. After a before or before-and-quit run, restart the sns-worker."
+
+initContainers:
+  - name: fetch-rds-secret
+    image:
+      repository: hub.zama.org/zama-protocol/zama.ai/aws-cli
+      tag: "2.30-dev"
+    command: ["/bin/sh", "-c"]
+    args:
+      - |
+        aws secretsmanager get-secret-value \
+          --secret-id "$RDS_ADMIN_SECRET_ID" \
+          --query SecretString \
+          --output text > /shared/rds-master.json
+    env:
+      - name: RDS_ADMIN_SECRET_ID
+        valueFrom:
+          configMapKeyRef:
+            name: db-admin-config
+            key: "RDS_ADMIN_SECRET_ID"
+    volumeMounts:
+      - name: shared-creds
+        mountPath: /shared
+
+  - name: download-dump
+    image:
+      repository: hub.zama.org/zama-protocol/zama.ai/aws-cli
+      tag: "2.30-dev"
+    command: ["/bin/sh", "-c"]
+    args:
+      - |
+        mkdir -p /dump/ciphertext_digest_seed_dir
+        aws s3 sync --no-progress "$S3_DUMP_URI" /dump/ciphertext_digest_seed_dir/
+    env:
+      - name: S3_DUMP_URI
+        value: "s3://zama-mainnet-coprocessor-table-dump/ciphertext-digest/v1/"
+    volumeMounts:
+      - name: dump
+        mountPath: /dump
+
+volumes:
+  - name: shared-creds
+    emptyDir:
+      medium: Memory
+  - name: dump
+    persistentVolumeClaim:
+      claimName: coproc-ciphertext-digest-restore-dump
+
+volumeMounts:
+  - name: shared-creds
+    mountPath: /shared
+  - name: dump
+    mountPath: /dump
+
+affinity:
+  nodeAffinity:
+    requiredDuringSchedulingIgnoredDuringExecution:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: karpenter.sh/nodepool
+              operator: In
+              values:
+                - zws-pool
+
+tolerations:
+  - key: karpenter.sh/nodepool
+    effect: NoSchedule
+    operator: Equal
+    value: zws-pool
