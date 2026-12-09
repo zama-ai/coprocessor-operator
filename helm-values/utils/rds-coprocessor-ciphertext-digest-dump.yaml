@@ -60,6 +60,9 @@ initContainers:
         -- Keep only settled rows. Rows newer than the cutoff may still be in
         -- flight at snapshot time, so they are left out. The cutoff is relative
         -- to the newest row in the snapshot, not to the current time.
+        -- In v0.14 the sns-worker sets both digests only after the S3 upload,
+        -- so both digests set means uploaded. s3_format_version is not used:
+        -- some uploaded legacy rows still have it NULL.
         CREATE TABLE public.ciphertext_digest_seed AS
         WITH cutoff AS (
           SELECT MAX(created_at) - (:'cutoff_age')::interval AS ts
@@ -79,20 +82,40 @@ initContainers:
         WHERE d.created_at < cutoff.ts
           AND d.ciphertext IS NOT NULL
           AND d.ciphertext128 IS NOT NULL
-          AND d.txn_is_sent
-          AND d.s3_format_version IS NOT NULL;
+          AND d.txn_is_sent;
 
         ALTER TABLE public.ciphertext_digest_seed ADD PRIMARY KEY (seed_id);
 
-        -- Summary for the run log.
+        -- Summary for the run log: how many source rows each filter left out,
+        -- in the order the filters apply.
+        WITH cutoff AS (
+          SELECT MAX(created_at) - (:'cutoff_age')::interval AS ts
+          FROM public.ciphertext_digest
+        )
         SELECT
-          (SELECT COUNT(*) FROM public.ciphertext_digest) AS source_rows,
-          COUNT(*) AS seed_rows,
-          MIN(created_at) AS seed_oldest,
-          MAX(created_at) AS seed_newest
-        FROM public.ciphertext_digest_seed;
+          MIN(cutoff.ts) AS cutoff,
+          COUNT(*) AS source_rows,
+          COUNT(*) FILTER (
+            WHERE d.created_at >= cutoff.ts
+          ) AS skipped_recent,
+          COUNT(*) FILTER (
+            WHERE d.created_at < cutoff.ts
+              AND (d.ciphertext IS NULL OR d.ciphertext128 IS NULL)
+          ) AS skipped_no_digest,
+          COUNT(*) FILTER (
+            WHERE d.created_at < cutoff.ts
+              AND d.ciphertext IS NOT NULL
+              AND d.ciphertext128 IS NOT NULL
+              AND NOT d.txn_is_sent
+          ) AS skipped_not_sent,
+          (SELECT COUNT(*) FROM public.ciphertext_digest_seed) AS seed_rows
+        FROM public.ciphertext_digest d, cutoff;
 
-        SELECT host_chain_id, COUNT(*) AS seed_rows
+        SELECT
+          host_chain_id,
+          COUNT(*) AS seed_rows,
+          MIN(created_at) AS oldest,
+          MAX(created_at) AS newest
         FROM public.ciphertext_digest_seed
         GROUP BY host_chain_id
         ORDER BY host_chain_id;

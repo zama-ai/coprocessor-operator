@@ -1,13 +1,22 @@
 # Seeds public.ciphertext_digest with historical digests published by Zama.
 #
-# Run after the coprocessor database is migrated to v0.14.10. The coprocessor
-# can keep running: the job never truncates or updates existing rows. It loads
-# the dump into a staging table (public.ciphertext_digest_seed), then merges it
-# in small batches with ON CONFLICT (handle) DO NOTHING. A batch that hits a
-# lock timeout or deadlock is retried, and rerunning the whole job is safe.
+# Run after the coprocessor database is migrated to v0.14.10, with the
+# sns-worker S3 migration still set to `no`. The coprocessor can keep running:
+# the job never truncates or updates existing rows. It loads the dump into a
+# staging table (public.ciphertext_digest_seed), then merges it in small
+# batches with ON CONFLICT (handle) DO NOTHING, each batch in its own short
+# transaction over one database session.
 #
 # Each inserted row is mirrored into ciphertext_digest_branch by the existing
-# mirror_ciphertext_digest_branchless trigger, so that table is not loaded here.
+# mirror_ciphertext_digest_branchless trigger, so that table is not loaded
+# here. That trigger also takes one of 256 per-chain advisory locks that the
+# coprocessor workers use for their own digest writes, so batches are kept
+# small and short to avoid stalling them. A batch that hits a lock timeout or
+# deadlock is skipped and retried in the next pass. Rerunning the job is safe.
+#
+# Next, run the sns-worker once with S3 migration in `dry-run` mode and check
+# that no seeded handle lacks a source object before switching to `before` or
+# `concurrent`.
 
 fullnameOverride: coprocessor-ciphertext-digest-restore
 
@@ -21,14 +30,15 @@ image:
   tag: "18-dev"
 
 env:
-  # Rows merged per transaction. Smaller batches hold fewer locks.
+  # Rows merged per transaction. Each row takes one of 256 per-chain advisory
+  # locks until commit, so keep this small: 100 rows touch about 80 of them.
   - name: BATCH_SIZE
-    value: "2000"
-  # Pause between batches to limit load on the database.
+    value: "100"
+  # Pause between batches, in seconds, to limit load on the database.
   - name: BATCH_PAUSE_SECONDS
-    value: "1"
-  # Attempts per batch before the job fails.
-  - name: MAX_BATCH_ATTEMPTS
+    value: "0.1"
+  # Passes over the batches that still have missing rows before the job fails.
+  - name: MAX_PASSES
     value: "5"
 
 persistentVolumeClaim:
@@ -59,7 +69,7 @@ job:
 
       : "${BATCH_SIZE:?BATCH_SIZE must be set}"
       : "${BATCH_PAUSE_SECONDS:?BATCH_PAUSE_SECONDS must be set}"
-      : "${MAX_BATCH_ATTEMPTS:?MAX_BATCH_ATTEMPTS must be set}"
+      : "${MAX_PASSES:?MAX_PASSES must be set}"
 
       export PGPASSWORD="$MASTER_PASS"
       export PGSSLMODE=require
@@ -85,99 +95,125 @@ job:
         /dump/ciphertext_digest_seed_dir/
 
       SEED_ROWS=$(psql "$DATABASE_CONNECTION" -v ON_ERROR_STOP=1 -tA \
-        -c 'SELECT COALESCE(MAX(seed_id), 0) FROM public.ciphertext_digest_seed')
+        -c 'SELECT COUNT(*) FROM public.ciphertext_digest_seed')
       echo "Seed rows: $SEED_ROWS"
 
-      echo "Merging into public.ciphertext_digest in batches of $BATCH_SIZE..."
-      inserted_total=0
-      lo=0
-      while [ "$lo" -lt "$SEED_ROWS" ]; do
-        hi=$((lo + BATCH_SIZE))
-        attempt=1
-        while :; do
-          if inserted=$(psql "$DATABASE_CONNECTION" -v ON_ERROR_STOP=1 -qtA \
-            -v lo="$lo" -v hi="$hi" <<'SQL'
-      SET lock_timeout = '5s';
-      WITH inserted AS (
-        INSERT INTO public.ciphertext_digest (
-          handle,
-          host_chain_id,
-          key_id_gw,
-          ciphertext,
-          ciphertext128,
-          ciphertext128_format,
-          transaction_id,
-          created_at,
-          txn_is_sent,
-          s3_format_version
+      pass=1
+      while :; do
+        echo "Merge pass $pass: batches of $BATCH_SIZE rows that are not yet in ciphertext_digest..."
+        # One session per pass. Each generated statement commits on its own;
+        # with ON_ERROR_STOP off, a batch that fails is logged and skipped.
+        if ! psql "$DATABASE_CONNECTION" -q -tA \
+          -v batch_size="$BATCH_SIZE" \
+          -v pause_seconds="$BATCH_PAUSE_SECONDS" <<'SQL'
+      \set ON_ERROR_STOP on
+
+      -- A batch waiting on a lock keeps the locks it already holds, which
+      -- blocks the workers, so give up quickly and retry in the next pass.
+      SET lock_timeout = '2s';
+
+      CREATE FUNCTION pg_temp.merge_seed_batch(lo BIGINT, hi BIGINT)
+      RETURNS BIGINT
+      LANGUAGE sql
+      AS $fn$
+        WITH inserted AS (
+          INSERT INTO public.ciphertext_digest (
+            handle,
+            host_chain_id,
+            key_id_gw,
+            ciphertext,
+            ciphertext128,
+            ciphertext128_format,
+            transaction_id,
+            created_at,
+            txn_is_sent,
+            s3_format_version
+          )
+          SELECT
+            handle,
+            host_chain_id,
+            key_id_gw,
+            ciphertext,
+            ciphertext128,
+            ciphertext128_format,
+            transaction_id,
+            created_at,
+            TRUE, -- already settled on the gateway: never resend
+            0     -- re-signed by this coprocessor's S3 migration
+          FROM public.ciphertext_digest_seed
+          WHERE seed_id > lo AND seed_id <= hi
+          ORDER BY handle
+          ON CONFLICT (handle) DO NOTHING
+          RETURNING 1
         )
-        SELECT
-          handle,
-          host_chain_id,
-          key_id_gw,
-          ciphertext,
-          ciphertext128,
-          ciphertext128_format,
-          transaction_id,
-          created_at,
-          TRUE, -- already settled on the gateway: never resend
-          0     -- initial S3 object format: the S3 migration picks it up
-        FROM public.ciphertext_digest_seed
-        WHERE seed_id > :lo AND seed_id <= :hi
-        ORDER BY handle
-        ON CONFLICT (handle) DO NOTHING
-        RETURNING 1
-      )
-      SELECT COUNT(*) FROM inserted;
-      SQL
-          ); then
-            break
-          fi
-          if [ "$attempt" -ge "$MAX_BATCH_ATTEMPTS" ]; then
-            echo "Batch seed_id $lo..$hi failed $attempt times, giving up." >&2
-            echo "Rerunning the job is safe: merged rows are skipped." >&2
-            exit 1
-          fi
-          echo "Batch seed_id $lo..$hi failed (attempt $attempt), retrying..."
-          attempt=$((attempt + 1))
-          sleep $((attempt * 5))
-        done
-        inserted_total=$((inserted_total + inserted))
-        echo "seed_id $lo..$hi: inserted $inserted (total $inserted_total, seed rows $SEED_ROWS)"
-        lo=$hi
-        sleep "$BATCH_PAUSE_SECONDS"
-      done
+        SELECT COUNT(*) FROM inserted;
+      $fn$;
 
-      echo "Verifying..."
-      psql "$DATABASE_CONNECTION" -v ON_ERROR_STOP=1 <<'SQL'
+      \set ON_ERROR_STOP off
+
+      -- One merge statement and one pause per batch that still has missing rows.
       SELECT
-        COUNT(*) FILTER (WHERE d.handle IS NULL) AS missing,
-        COUNT(*) FILTER (
-          WHERE d.handle IS NOT NULL
-            AND (d.ciphertext IS DISTINCT FROM s.ciphertext
-                 OR d.ciphertext128 IS DISTINCT FROM s.ciphertext128)
-        ) AS digest_mismatch
-      FROM public.ciphertext_digest_seed s
-      LEFT JOIN public.ciphertext_digest d ON d.handle = s.handle;
+        format(
+          'SELECT %L || pg_temp.merge_seed_batch(%s, %s)',
+          format('seed_id %s..%s: inserted ', lo, lo + :batch_size),
+          lo,
+          lo + :batch_size
+        ),
+        format('DO $pause$ BEGIN PERFORM pg_sleep(%s); END $pause$', :pause_seconds)
+      FROM (
+        SELECT DISTINCT (s.seed_id - 1) / :batch_size * :batch_size AS lo
+        FROM public.ciphertext_digest_seed s
+        WHERE NOT EXISTS (
+          SELECT 1 FROM public.ciphertext_digest d WHERE d.handle = s.handle
+        )
+      ) batches
+      ORDER BY lo
+      \gexec
       SQL
+        then
+          echo "Merge pass $pass ended early." >&2
+        fi
 
-      MISSING=$(psql "$DATABASE_CONNECTION" -v ON_ERROR_STOP=1 -tA <<'SQL'
+        MISSING=$(psql "$DATABASE_CONNECTION" -v ON_ERROR_STOP=1 -tA <<'SQL'
       SELECT COUNT(*)
       FROM public.ciphertext_digest_seed s
       WHERE NOT EXISTS (
         SELECT 1 FROM public.ciphertext_digest d WHERE d.handle = s.handle
       );
       SQL
+        )
+        echo "Merge pass $pass done: $MISSING of $SEED_ROWS seed rows still missing."
+
+        if [ "$MISSING" -eq 0 ]; then
+          break
+        fi
+        if [ "$pass" -ge "$MAX_PASSES" ]; then
+          echo "$MISSING seed rows still missing after $pass passes; keeping the staging table." >&2
+          echo "Rerunning the job is safe: it only retries the missing rows." >&2
+          exit 1
+        fi
+        pass=$((pass + 1))
+        sleep 30
+      done
+
+      # Rows this coprocessor already had are kept as they are. A different
+      # digest there means it disagrees with Zama on that handle.
+      MISMATCH=$(psql "$DATABASE_CONNECTION" -v ON_ERROR_STOP=1 -tA <<'SQL'
+      SELECT COUNT(*)
+      FROM public.ciphertext_digest_seed s
+      JOIN public.ciphertext_digest d ON d.handle = s.handle
+      WHERE (d.ciphertext IS NOT NULL AND d.ciphertext <> s.ciphertext)
+         OR (d.ciphertext128 IS NOT NULL AND d.ciphertext128 <> s.ciphertext128);
+      SQL
       )
-      if [ "$MISSING" -ne 0 ]; then
-        echo "$MISSING seed rows are missing from ciphertext_digest; keeping the staging table." >&2
-        exit 1
+      if [ "$MISMATCH" -ne 0 ]; then
+        echo "WARNING: $MISMATCH existing rows have a different digest than Zama's seed. Report this to Zama." >&2
       fi
 
       psql "$DATABASE_CONNECTION" -v ON_ERROR_STOP=1 \
         -c 'DROP TABLE public.ciphertext_digest_seed'
 
-      echo "Restore complete ✅ ($inserted_total rows inserted)"
+      echo "Restore complete ✅ ($SEED_ROWS seed rows present in ciphertext_digest)"
 
 initContainers:
   - name: fetch-rds-secret
