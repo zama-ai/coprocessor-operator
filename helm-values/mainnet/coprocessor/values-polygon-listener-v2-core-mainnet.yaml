@@ -1,0 +1,17 @@
+# Draft: layer over utils/listener-v2-core.yaml. Approve both the start and finality policy.
+listeners:
+  - name: polygon
+    config:
+      blockchain:
+        chain_id: "137"
+        network: polygon-mainnet
+        finality_active: true
+        finality_tag: true
+        finality_depth: 64
+        strategy:
+          automatic_startup: true
+          block_start_on_first_start: REQUIRED_FIRST_BLOCK
+    env:
+      - name: APP_BLOCKCHAIN__RPC_URL
+        valueFrom:
+          secretKeyRef: {name: rpc-credentials, key: polygon-rpc-url}
