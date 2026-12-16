@@ -196,7 +196,7 @@ job:
 
 env:
   - name: S3_DUMP_URI
-    value: "" # CHANGE ME: S3 URI for the dump directory, e.g. s3://<bucket>/ciphertext-digest/v1/
+    value: "" # CHANGE ME: S3 URI for the dump directory, e.g. s3://<bucket>/ciphertext-digest/v<N>/, with N one above the bucket's latest dump version
   - name: AWS_DEFAULT_REGION
     value: "" # CHANGE ME: AWS region containing the destination bucket
 

@@ -322,7 +322,7 @@ initContainers:
         aws s3 sync --no-progress "$S3_DUMP_URI" /dump/ciphertext_digest_seed_dir/
     env:
       - name: S3_DUMP_URI
-        value: "s3://zama-mainnet-coprocessor-table-dump/ciphertext-digest/v1/"
+        value: "s3://zama-mainnet-coprocessor-table-dump/ciphertext-digest/v2/"
     volumeMounts:
       - name: dump
         mountPath: /dump
