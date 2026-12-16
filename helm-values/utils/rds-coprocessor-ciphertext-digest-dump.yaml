@@ -46,9 +46,40 @@ initContainers:
         : "${DATABASE_USERNAME:?DATABASE_USERNAME must be set}"
         : "${PGPASSWORD:?PGPASSWORD must be set}"
         : "${SEED_CUTOFF_AGE:?SEED_CUTOFF_AGE must be set}"
+        : "${LIVE_DATABASE_IDENTIFIER:?LIVE_DATABASE_IDENTIFIER must be set}"
 
         export PGSSLMODE="$DATABASE_SSLMODE"
         DATABASE_CONNECTION="host=$DATABASE_HOST port=$DATABASE_PORT user=$DATABASE_USERNAME dbname=$DATABASE_NAME sslmode=$DATABASE_SSLMODE"
+
+        # The RDS IAM cutover made coprocessor_user, which owns every table and
+        # the public schema, IAM-only, and took it away from the master login.
+        # Undo both on this copy only, so the master can read ciphertext_digest
+        # and create the seed table. Removing rds_iam comes first: a master
+        # that inherits it would become IAM-only too and could not log in
+        # again for pg_dump. On the live database this would lock every
+        # coprocessor workload out, so refuse it by name and by its sessions.
+        if [ "${DATABASE_HOST%%.*}" = "$LIVE_DATABASE_IDENTIFIER" ]; then
+          echo "DATABASE_HOST is the live database; point it at a snapshot-restore copy" >&2
+          exit 1
+        fi
+        echo "Restoring master access to coprocessor_user on $DATABASE_HOST..."
+        psql "$DATABASE_CONNECTION" -X -v ON_ERROR_STOP=1 <<'EOSQL'
+        BEGIN;
+          SET LOCAL lock_timeout = '3s';
+          DO $check$
+          BEGIN
+            -- The live workloads connect as coprocessor_user; a fresh copy has
+            -- no such session.
+            IF EXISTS (
+              SELECT 1 FROM pg_stat_activity WHERE usename = 'coprocessor_user'
+            ) THEN
+              RAISE EXCEPTION 'coprocessor_user has open sessions: this looks like the live database';
+            END IF;
+          END $check$;
+          REVOKE rds_iam FROM coprocessor_user;
+          GRANT coprocessor_user TO CURRENT_USER;
+        COMMIT;
+        EOSQL
 
         echo "Building public.ciphertext_digest_seed on $DATABASE_HOST..."
         psql "$DATABASE_CONNECTION" \
@@ -137,6 +168,10 @@ initContainers:
     env:
       - name: DATABASE_HOST
         value: "" # CHANGE ME: only use a snapshot-restore database
+      # The live RDS instance identifier (DATABASE_HOST up to the first dot).
+      # The job refuses to run against it.
+      - name: LIVE_DATABASE_IDENTIFIER
+        value: "" # CHANGE ME: e.g. zama-mainnet-coprocessor
       - name: DATABASE_PORT
         value: "5432"
       - name: DATABASE_NAME
