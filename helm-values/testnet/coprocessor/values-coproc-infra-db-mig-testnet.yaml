@@ -1,5 +1,5 @@
 # Coprocessor Helm chart: 0.13.29
-# Testnet promotion target: v0.14.6 (db-migration hotfix); see README.md before rollout.
+# Testnet promotion target: v0.14.10; see README.md before rollout.
 
 commonConfig:
   databaseUser:
@@ -58,7 +58,7 @@ dbMigration:
   enabled: true
   image:
     name: hub.zama.org/zama-protocol/zama-ai/fhevm/coprocessor/db-migration
-    tag: "v0.14.6@sha256:78b714571bd0a22358f386b851d16224eff5a091b6e4121d22a21af20e9f329e"
+    tag: "v0.14.10@sha256:1e155bda7726b510dc84fa25b9f844469c67dfeb4b20b5be3aa451b8483ccd3e"
   resources:
     requests:
       cpu: 2
