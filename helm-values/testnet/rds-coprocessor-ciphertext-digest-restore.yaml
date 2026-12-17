@@ -5,6 +5,12 @@
 # job inserts them, skip the digest-branch mirror trigger and its advisory
 # locks. The job checks for it and refuses to run without it.
 #
+# The job logs in as coprocessor_user, which owns the coprocessor tables, with
+# an RDS IAM token: after the RDS IAM cutover the master can no longer write
+# them. A sidecar refreshes the token, which expires after 15 minutes. It
+# needs terraform-coprocessor-modules with rds-db:connect for db-admin and
+# DATABASE_RDS_HOSTNAME in db-admin-config, and Kubernetes 1.29 or later.
+#
 # The coprocessor can keep running: the job never truncates or updates
 # existing rows. It loads the dump into a staging table
 # (public.ciphertext_digest_seed), then merges it in small batches, each in its
@@ -20,9 +26,8 @@
 #
 # Imported rows get txn_is_sent = TRUE, so the transaction sender never sends
 # them, and s3_format_version = 0, so the sns-worker S3 migration re-signs and
-# republishes them. Run this job with S3 migration set to `no`. Then run the
-# sns-worker once in `dry-run` mode to check that no imported handle lacks a
-# source object, and switch to `before` or `concurrent`.
+# republishes them. Run this job with the sns-worker S3 migration set to `no`,
+# then set it back to `concurrent`.
 
 fullnameOverride: coprocessor-ciphertext-digest-restore
 
@@ -36,6 +41,12 @@ image:
   tag: "18-dev"
 
 env:
+  # IAM tokens are signed for the raw RDS hostname, so connect to it directly.
+  - name: DATABASE_RDS_HOSTNAME
+    valueFrom:
+      configMapKeyRef:
+        name: db-admin-config
+        key: DATABASE_RDS_HOSTNAME
   # Rows merged per transaction.
   - name: BATCH_SIZE
     value: "1000"
@@ -66,7 +77,8 @@ podSecurityContext:
 
 job:
   enabled: true
-  ttlSecondsAfterFinished: 600
+  # Keep the finished Job and its logs for a week.
+  ttlSecondsAfterFinished: 604800
   backoffLimit: 1
   restartPolicy: Never
   command:
@@ -76,17 +88,27 @@ job:
     - |
       set -euo pipefail
 
-      MASTER_USER=$(jq -r '.username' /shared/rds-master.json)
-      MASTER_PASS=$(jq -r '.password' /shared/rds-master.json)
-
       : "${BATCH_SIZE:?BATCH_SIZE must be set}"
       : "${BATCH_PAUSE_SECONDS:?BATCH_PAUSE_SECONDS must be set}"
       : "${MAX_PASSES:?MAX_PASSES must be set}"
       : "${CREATED_MARGIN:?CREATED_MARGIN must be set}"
 
-      export PGPASSWORD="$MASTER_PASS"
+      : "${DATABASE_RDS_HOSTNAME:?DATABASE_RDS_HOSTNAME must be set}"
+
+      # Each new connection reads the current token from the sidecar.
+      for _ in $(seq 60); do
+        [ -s /shared/iam-token ] && break
+        sleep 2
+      done
+      if [ ! -s /shared/iam-token ]; then
+        echo "No RDS IAM token from the rds-iam-token sidecar" >&2
+        exit 1
+      fi
+      psql() { PGPASSWORD=$(cat /shared/iam-token) command psql "$@"; }
+      pg_restore() { PGPASSWORD=$(cat /shared/iam-token) command pg_restore "$@"; }
+
       export PGSSLMODE=require
-      DATABASE_CONNECTION="host=coprocessor-database.coproc.svc.cluster.local port=5432 user=$MASTER_USER dbname=coprocessor sslmode=require"
+      DATABASE_CONNECTION="host=$DATABASE_RDS_HOSTNAME port=5432 user=coprocessor_user dbname=coprocessor sslmode=require"
 
       if [ ! -r /dump/ciphertext_digest_seed_dir/toc.dat ]; then
         echo "Dump directory is missing or unreadable" >&2
@@ -130,9 +152,9 @@ job:
       psql "$DATABASE_CONNECTION" -v ON_ERROR_STOP=1 \
         -c 'DROP TABLE IF EXISTS public.ciphertext_digest_seed CASCADE'
       pg_restore \
-        --host=coprocessor-database.coproc.svc.cluster.local \
+        --host="$DATABASE_RDS_HOSTNAME" \
         --port=5432 \
-        --username="$MASTER_USER" \
+        --username=coprocessor_user \
         --dbname=coprocessor \
         --no-owner \
         --no-privileges \
@@ -294,23 +316,39 @@ job:
       echo "concurrent mode. After a before or before-and-quit run, restart the sns-worker."
 
 initContainers:
-  - name: fetch-rds-secret
+  # Native sidecar: runs for the whole Job and stops when the restore ends.
+  - name: rds-iam-token
     image:
       repository: hub.zama.org/zama-protocol/zama.ai/aws-cli
       tag: "2.30-dev"
+    restartPolicy: Always
     command: ["/bin/sh", "-c"]
     args:
       - |
-        aws secretsmanager get-secret-value \
-          --secret-id "$RDS_ADMIN_SECRET_ID" \
-          --query SecretString \
-          --output text > /shared/rds-master.json
+        set -eu
+        # Exit at once when Kubernetes stops the sidecar after the restore.
+        trap 'exit 0' TERM
+        while :; do
+          aws rds generate-db-auth-token \
+            --hostname "$DATABASE_RDS_HOSTNAME" \
+            --port 5432 \
+            --username coprocessor_user \
+            --region "$AWS_REGION" > /shared/iam-token.tmp
+          mv /shared/iam-token.tmp /shared/iam-token
+          sleep 300 &
+          wait $!
+        done
     env:
-      - name: RDS_ADMIN_SECRET_ID
+      - name: DATABASE_RDS_HOSTNAME
         valueFrom:
           configMapKeyRef:
             name: db-admin-config
-            key: "RDS_ADMIN_SECRET_ID"
+            key: DATABASE_RDS_HOSTNAME
+      - name: AWS_REGION
+        valueFrom:
+          configMapKeyRef:
+            name: db-admin-config
+            key: AWS_REGION
     volumeMounts:
       - name: shared-creds
         mountPath: /shared

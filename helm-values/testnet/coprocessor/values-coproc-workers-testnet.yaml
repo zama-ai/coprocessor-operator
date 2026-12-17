@@ -244,6 +244,8 @@ snsWorker:
         configMapKeyRef:
           name: coprocessor-config
           key: S3_BUCKET_NAME
+    s3Migration:
+      mode: concurrent
   tracing:
     service: testnet-coprocessor-sns-worker
   disabledArgs:
@@ -272,7 +274,6 @@ snsWorker:
     - --cleanup-interval=1000000s
     - --liveness-threshold=70s
     - --log-level=INFO
-    - --s3-migration=concurrent
     - --s3-migration-max-retries=120
   wallet:
     enabled: true
