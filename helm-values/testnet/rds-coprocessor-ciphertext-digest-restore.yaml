@@ -38,10 +38,10 @@ image:
 env:
   # Rows merged per transaction.
   - name: BATCH_SIZE
-    value: "200"
+    value: "1000"
   # Pause between batches, in seconds, to limit load on the database.
   - name: BATCH_PAUSE_SECONDS
-    value: "0.2"
+    value: "0.1"
   # Passes over the rows still to import before the job fails.
   - name: MAX_PASSES
     value: "5"
@@ -184,9 +184,11 @@ job:
         echo "Merge pass $pass: batches of $BATCH_SIZE rows..."
         # One session per pass. Each generated statement commits on its own;
         # with ON_ERROR_STOP off, a batch that fails is logged and skipped.
+        # Each batch that commits prints one "inserted N" line, kept on the
+        # volume to total the import across passes and reruns.
         if ! psql "$DATABASE_CONNECTION" -q -tA \
           -v batch_size="$BATCH_SIZE" \
-          -v pause_seconds="$BATCH_PAUSE_SECONDS" <<'SQL'
+          -v pause_seconds="$BATCH_PAUSE_SECONDS" <<'SQL' | tee -a /dump/merge-batches.log
       \set ON_ERROR_STOP on
 
       -- Bound waits on rows the workers are writing; retry in the next pass.
@@ -285,6 +287,8 @@ job:
         -c 'DROP VIEW public.ciphertext_digest_seed_todo' \
         -c 'DROP TABLE public.ciphertext_digest_seed'
 
+      INSERTED=$(awk '/: inserted [0-9]+$/ { total += $NF } END { print total + 0 }' /dump/merge-batches.log)
+      echo "Inserted $INSERTED rows into ciphertext_digest. Report this number to Zama."
       echo "Restore complete ✅"
       echo "The sns-worker S3 migration picks the imported rows up by itself only in"
       echo "concurrent mode. After a before or before-and-quit run, restart the sns-worker."
