@@ -1,0 +1,112 @@
+# Switches coprocessor_user from password to RDS IAM authentication. Run once,
+# in the cutover window, after every coprocessor service is stopped: the Job
+# refuses to run while any coprocessor_user session is open. See README.md.
+
+fullnameOverride: coprocessor-db-iam-cutover
+
+imagePullSecrets:
+  - name: registry-credentials
+
+serviceAccountName: db-admin
+
+image:
+  repository: hub.zama.org/zama-protocol/zama.ai/postgres
+  tag: "18-dev"
+
+initContainers:
+  - name: fetch-rds-secret
+    image:
+      repository: hub.zama.org/zama-protocol/zama.ai/aws-cli
+      tag: "2.30-dev"
+    command: ["/bin/sh", "-c"]
+    args:
+      - |
+        aws secretsmanager get-secret-value \
+          --secret-id "$RDS_ADMIN_SECRET_ID" \
+          --query SecretString \
+          --output text > /shared/rds-master.json
+    env:
+      - name: RDS_ADMIN_SECRET_ID
+        valueFrom:
+          configMapKeyRef:
+            name: db-admin-config
+            key: "RDS_ADMIN_SECRET_ID"
+    volumeMounts:
+      - name: shared-creds
+        mountPath: /shared
+
+job:
+  enabled: true
+  # Keep the completed Job so a GitOps tool does not recreate and rerun it.
+  ttlSecondsAfterFinished: null
+  backoffLimit: 1
+  restartPolicy: Never
+  command:
+    - /bin/sh
+    - -c
+  args:
+    - |
+      set -euo pipefail
+
+      MASTER_USER=$(jq -r '.username' /shared/rds-master.json)
+      PGPASSWORD=$(jq -r '.password' /shared/rds-master.json)
+      export PGPASSWORD
+
+      CONNECTION="host=coprocessor-database.coproc.svc.cluster.local port=5432 user=$MASTER_USER dbname=coprocessor sslmode=require"
+
+      psql -X "$CONNECTION" -v ON_ERROR_STOP=1 -v master_user="$MASTER_USER" <<'EOSQL'
+      BEGIN;
+        SET LOCAL lock_timeout = '3s';
+        SELECT set_config('cutover.master_user', :'master_user', true);
+        DO $check$
+        BEGIN
+          IF current_database() <> 'coprocessor'
+             OR session_user <> current_setting('cutover.master_user') THEN
+            RAISE EXCEPTION 'Unexpected database or administrative login';
+          END IF;
+          -- Open sessions keep working after the grant: stop every service first.
+          IF EXISTS (SELECT 1 FROM pg_stat_activity WHERE usename = 'coprocessor_user') THEN
+            RAISE EXCEPTION 'coprocessor_user still has open sessions';
+          END IF;
+        END $check$;
+
+        -- Large objects the master owns from earlier restores: hand them to
+        -- coprocessor_user while the master can still act as it.
+        DO $reassign$
+        DECLARE
+          lo_oid oid;
+        BEGIN
+          FOR lo_oid IN
+            SELECT oid FROM pg_largeobject_metadata
+            WHERE lomowner = (SELECT oid FROM pg_roles WHERE rolname = current_setting('cutover.master_user'))
+          LOOP
+            EXECUTE format('ALTER LARGE OBJECT %s OWNER TO coprocessor_user', lo_oid);
+          END LOOP;
+        END $reassign$;
+
+        -- The master must never inherit IAM authentication through the app role.
+        REVOKE coprocessor_user FROM :"master_user";
+        GRANT rds_iam TO coprocessor_user;
+
+        DO $check$
+        BEGIN
+          IF pg_has_role(current_setting('cutover.master_user'), 'rds_iam', 'MEMBER')
+             OR NOT pg_has_role('coprocessor_user', 'rds_iam', 'MEMBER') THEN
+            RAISE EXCEPTION 'Unexpected IAM membership after cutover';
+          END IF;
+        END $check$;
+      COMMIT;
+      EOSQL
+
+      # A new connection: the master must still log in with its password.
+      psql -X "$CONNECTION" -v ON_ERROR_STOP=1 -tAc 'SELECT session_user'
+      echo "coprocessor_user now uses IAM authentication; master password login OK."
+
+volumes:
+  - name: shared-creds
+    emptyDir:
+      medium: Memory
+
+volumeMounts:
+  - name: shared-creds
+    mountPath: /shared
