@@ -4,21 +4,23 @@
 commonConfig:
   canonicalProtocolConfigChainId: "11155111"
   databaseUser:
-    valueFrom:
-      secretKeyRef:
-        name: coprocessor-user-rds-credentials
-        key: username
-  databasePassword:
-    valueFrom:
-      secretKeyRef:
-        name: coprocessor-user-rds-credentials
-        key: password
+    value: coprocessor_user
+  # RDS IAM authentication: the token is signed for, and TLS verify-full checks,
+  # the raw RDS hostname, not the coprocessor-database ExternalName.
   databaseEndpoint:
     valueFrom:
       configMapKeyRef:
         name: coprocessor-config
-        key: DATABASE_ENDPOINT
-  databaseUrl: "postgresql://$(DATABASE_USER):$(DATABASE_PASSWORD)@$(DATABASE_ENDPOINT)/coprocessor"
+        key: DATABASE_RDS_HOSTNAME
+  databaseUrl: "postgresql://$(DATABASE_USER)@$(DATABASE_ENDPOINT)/coprocessor?sslmode=verify-full&sslrootcert=/etc/ssl/rds/global-rds-ca-root.pem"
+  databaseAuthMode: iam
+  databaseIamRegion:
+    valueFrom:
+      configMapKeyRef:
+        name: coprocessor-config
+        key: AWS_REGION
+  databaseSslRootCert:
+    enabled: true
   tracing:
     enabled: true
     endpoint: "http://k8s-monitoring-alloy-receiver.monitoring.svc.cluster.local:4317"
@@ -58,6 +60,7 @@ chains:
 
 tfheWorker:
   enabled: true
+  serviceAccountName: coproc-worker
   image:
     name: hub.zama.org/zama-protocol/zama-ai/fhevm/coprocessor/tfhe-worker
     tag: "v0.14.5@sha256:1212ab97b0f834ddaba90bb506f62cbbd692ef799eb718f5e28a459876bb1694"
@@ -135,6 +138,7 @@ tfheWorker:
 
 zkProofWorker:
   enabled: true
+  serviceAccountName: coproc-worker
   image:
     name: hub.zama.org/zama-protocol/zama-ai/fhevm/coprocessor/zkproof-worker
     tag: "v0.14.5@sha256:3808a377136b5a967f84478552efb6916234b550484fde4d1cb387e52effa5b9"
