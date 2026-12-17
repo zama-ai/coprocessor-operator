@@ -60,7 +60,20 @@ job:
         SELECT 1 FROM pg_roles WHERE rolname = 'coprocessor_user'
       ) AS role_exists \gset
 
-      \if :role_exists
+      -- After the RDS IAM cutover, coprocessor_user logs in with IAM and the
+      -- master must not be its member: membership would pass rds_iam on and
+      -- disable the master's password login. Schema-level grants below need
+      -- that membership, so they are skipped.
+      SELECT EXISTS (
+        SELECT 1 FROM pg_auth_members m
+        JOIN pg_roles r ON r.oid = m.roleid
+        JOIN pg_roles u ON u.oid = m.member
+        WHERE r.rolname = 'rds_iam' AND u.rolname = 'coprocessor_user'
+      ) AS coprocessor_user_iam \gset
+
+      \if :coprocessor_user_iam
+        \echo 'coprocessor_user uses RDS IAM authentication: skipping its password and schema-level grants.'
+      \elif :role_exists
         ALTER ROLE coprocessor_user WITH LOGIN PASSWORD :'app_password';
       \else
         CREATE ROLE coprocessor_user WITH LOGIN PASSWORD :'app_password';
@@ -68,8 +81,12 @@ job:
 
       GRANT CONNECT ON DATABASE coprocessor TO coprocessor_user;
       GRANT CREATE ON DATABASE coprocessor TO coprocessor_user;
-      GRANT USAGE, CREATE ON SCHEMA public TO coprocessor_user;
-      ALTER SCHEMA public OWNER TO coprocessor_user;
+
+      \if :coprocessor_user_iam
+      \else
+        GRANT USAGE, CREATE ON SCHEMA public TO coprocessor_user;
+        ALTER SCHEMA public OWNER TO coprocessor_user;
+      \endif
 
       -- postgres-exporter monitoring user
       SELECT EXISTS (
@@ -98,19 +115,22 @@ job:
 
       GRANT CONNECT ON DATABASE coprocessor TO sql_exporter;
 
-      -- Grant read-only access for sql_exporter on all current tables/sequences
-      GRANT USAGE ON SCHEMA public TO sql_exporter;
-      GRANT SELECT ON ALL TABLES IN SCHEMA public TO sql_exporter;
-      GRANT SELECT ON ALL SEQUENCES IN SCHEMA public TO sql_exporter;
+      \if :coprocessor_user_iam
+      \else
+        -- Grant read-only access for sql_exporter on all current tables/sequences
+        GRANT USAGE ON SCHEMA public TO sql_exporter;
+        GRANT SELECT ON ALL TABLES IN SCHEMA public TO sql_exporter;
+        GRANT SELECT ON ALL SEQUENCES IN SCHEMA public TO sql_exporter;
 
-      -- Set default privileges so future objects created by coprocessor_user are also readable by sql_exporter
-      -- master user must be a member of coprocessor_user to ALTER its default privileges
-      GRANT coprocessor_user TO :"master_user";
+        -- Set default privileges so future objects created by coprocessor_user are also readable by sql_exporter
+        -- master user must be a member of coprocessor_user to ALTER its default privileges
+        GRANT coprocessor_user TO :"master_user";
 
-      ALTER DEFAULT PRIVILEGES FOR ROLE coprocessor_user IN SCHEMA public
-        GRANT SELECT ON TABLES TO sql_exporter;
-      ALTER DEFAULT PRIVILEGES FOR ROLE coprocessor_user IN SCHEMA public
-        GRANT SELECT ON SEQUENCES TO sql_exporter;
+        ALTER DEFAULT PRIVILEGES FOR ROLE coprocessor_user IN SCHEMA public
+          GRANT SELECT ON TABLES TO sql_exporter;
+        ALTER DEFAULT PRIVILEGES FOR ROLE coprocessor_user IN SCHEMA public
+          GRANT SELECT ON SEQUENCES TO sql_exporter;
+      \endif
 
       EOSQL
 
