@@ -1,5 +1,5 @@
 # Coprocessor Helm chart: 0.13.29 
-# Testnet promotion target: v0.14.5; see README.md before rollout.
+# Testnet promotion target: v0.14.5, sns-worker v0.14.10; see README.md before rollout.
 
 commonConfig:
   canonicalProtocolConfigChainId: "11155111"
@@ -213,7 +213,7 @@ snsWorker:
   enabled: true
   image:
     name: hub.zama.org/zama-protocol/zama-ai/fhevm/coprocessor/sns-worker
-    tag: "v0.14.5@sha256:bd15fcdba4d114aa8129cbba86c738e7e46ac86bb67d54d61d029ec2a7f5ef01"
+    tag: "v0.14.10@sha256:fcd9e10ad9032035b5b68f50d8b80d5c738358b8c5196e8d8945548c2606482a"
   replicas: 2
   # 55% target + default 10% tolerance: scale up above ~60.5%, down below ~49.5%.
   hpa:
@@ -244,6 +244,8 @@ snsWorker:
         configMapKeyRef:
           name: coprocessor-config
           key: S3_BUCKET_NAME
+    s3Migration:
+      mode: concurrent
   tracing:
     service: testnet-coprocessor-sns-worker
   disabledArgs:
@@ -272,7 +274,6 @@ snsWorker:
     - --cleanup-interval=1000000s
     - --liveness-threshold=70s
     - --log-level=INFO
-    - --s3-migration=concurrent
     - --s3-migration-max-retries=120
   wallet:
     enabled: true
