@@ -312,8 +312,8 @@ job:
       INSERTED=$(awk '/: inserted [0-9]+$/ { total += $NF } END { print total + 0 }' /dump/merge-batches.log)
       echo "Inserted $INSERTED rows into ciphertext_digest. Report this number to Zama."
       echo "Restore complete ✅"
-      echo "The sns-worker S3 migration picks the imported rows up by itself only in"
-      echo "concurrent mode. After a before or before-and-quit run, restart the sns-worker."
+      echo "Next: set the sns-worker S3 migration back to concurrent so it republishes"
+      echo "the imported rows (upgrade the workers without --set snsWorker.config.s3Migration.mode=no)."
 
 initContainers:
   # Native sidecar: runs for the whole Job and stops when the restore ends.
