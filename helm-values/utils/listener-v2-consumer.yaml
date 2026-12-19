@@ -1,0 +1,46 @@
+# Review only. Separate release; never overlay the incumbent writer's values.
+dbMigration:
+  enabled: false
+tfheWorker:
+  enabled: false
+podLabels:
+  network/rds-client: "true"
+commonConfig:
+  databaseAuthMode: password
+  databaseEndpoint:
+    valueFrom:
+      configMapKeyRef: {name: listener-v2-endpoints, key: DATABASE_ENDPOINT}
+  databaseUrl: "postgresql://coprocessor_user@$(DATABASE_ENDPOINT)/coprocessor?sslmode=verify-full"
+hostListenerConsumerShared:
+  serviceAccountName: listener-v2-consumer
+  image:
+    name: hub.zama.org/zama-protocol/zama-ai/fhevm/coprocessor/host-listener
+    tag: "DRAFT@sha256:REQUIRED"
+  replicas: 1
+  config:
+    brokerAuthMode: password
+    brokerUrl:
+      valueFrom:
+        secretKeyRef: {name: listener-v2-broker, key: broker-url}
+  # The CLI reads BROKER_URL. Keep both passwords out of process arguments.
+  disabledArgs: [broker-url]
+  env:
+    - name: PGPASSWORD
+      valueFrom:
+        secretKeyRef: {name: coprocessor-user-rds-credentials, key: password}
+    - name: PGSSLROOTCERT
+      valueFrom:
+        configMapKeyRef: {name: listener-v2-endpoints, key: rds-ca.pem}
+  ports: {healthcheck: 8080, metrics: 9100}
+  serviceMonitor:
+    enabled: true
+  probes:
+    liveness:
+      enabled: true
+    readiness:
+      enabled: true
+  tolerations:
+    - key: karpenter.sh/nodepool
+      operator: Equal
+      value: zws-pool
+      effect: NoSchedule

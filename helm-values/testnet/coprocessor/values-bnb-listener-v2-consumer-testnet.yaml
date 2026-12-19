@@ -1,0 +1,15 @@
+# Draft: layer over utils/listener-v2-consumer.yaml, not v1.
+commonConfig:
+  canonicalProtocolConfigChainId: "11155111"
+chains:
+  - name: bnb
+    chainId: "97"
+    kmsGenerationContractAddress: "0x0000000000000000000000000000000000000000"
+    # Blocked: confirm ProtocolConfig and ConfidentialBridge coverage before release.
+    aclContractAddressValueFrom:
+      configMapKeyRef: {name: bnb-sc-addresses, key: acl.address}
+    fhevmExecutorContractAddressValueFrom:
+      configMapKeyRef: {name: bnb-sc-addresses, key: fhevm_executor.address}
+    hostListenerConsumer:
+      enabled: true
+      serviceName: testnet-host-listener-consumer-bnb
