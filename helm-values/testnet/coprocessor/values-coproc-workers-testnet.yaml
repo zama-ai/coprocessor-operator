@@ -1,4 +1,4 @@
-# Coprocessor Helm chart: 0.13.29 
+# Coprocessor Helm chart: 0.13.29
 # Testnet promotion target: v0.14.5, sns-worker v0.14.10; see README.md before rollout.
 
 commonConfig:
@@ -94,7 +94,7 @@ tfheWorker:
   extraArgs:
     - --run-bg-worker
     - --worker-polling-interval-ms=10000
-    - --work-items-batch-size=16
+    - --work-items-batch-size=100
     - --dependence-chains-per-batch=100
     - --key-cache-size=32
     - --coprocessor-fhe-threads=64
