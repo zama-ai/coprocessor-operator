@@ -91,6 +91,8 @@ hostListenerPollerShared:
     - --log-level=INFO
     - --dependence-cross-block
     - --finality-lag=15
+    # BNB testnet produces about two blocks per second. This pause also applies during catch-up.
+    - --poll-interval-ms=500
     # 2026-11-02 04:12:12 UTC: 12h before SETUP_1-55 execution on Sepolia.
     - --seed-start-block=140315373
   ports:
