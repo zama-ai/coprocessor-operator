@@ -91,6 +91,8 @@ hostListenerPollerShared:
     - --log-level=INFO
     - --dependence-cross-block
     - --finality-lag=15
+    - --poll-interval-ms=100
+    - --batch-size=500
     # 2026-11-02 04:12:12 UTC: 12h before SETUP_1-55 execution on Sepolia.
     - --seed-start-block=140315373
   ports:
