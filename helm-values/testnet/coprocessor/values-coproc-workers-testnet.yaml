@@ -94,7 +94,7 @@ tfheWorker:
   extraArgs:
     - --run-bg-worker
     - --worker-polling-interval-ms=10000
-    - --work-items-batch-size=16
+    - --work-items-batch-size=100
     - --dependence-chains-per-batch=100
     - --key-cache-size=32
     - --coprocessor-fhe-threads=64
