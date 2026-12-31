@@ -18,6 +18,10 @@ env:
     value: "137"
   - name: POLYGON_SEED_START_BLOCK
     value: "91491593"
+  - name: BNB_CHAIN_ID
+    value: "56"
+  - name: BNB_SEED_START_BLOCK
+    value: "" # CHANGE ME: bnb_seed_start_block from the dump logs
   - name: GATEWAY_REPLAY_START
     value: "2860826"
 
@@ -50,6 +54,8 @@ job:
       : "${REPLAY_START_BLOCK:?REPLAY_START_BLOCK must be set}"
       : "${POLYGON_SEED_START_BLOCK:?POLYGON_SEED_START_BLOCK must be set}"
       : "${GATEWAY_REPLAY_START:?GATEWAY_REPLAY_START must be set}"
+      : "${BNB_CHAIN_ID:?BNB_CHAIN_ID must be set}"
+      : "${BNB_SEED_START_BLOCK:?BNB_SEED_START_BLOCK must be set}"
 
       export PGPASSWORD="$MASTER_PASS"
       export PGSSLMODE=require
@@ -99,6 +105,8 @@ job:
         -v replay_start_block="$REPLAY_START_BLOCK" \
         -v polygon_chain_id="$POLYGON_CHAIN_ID" \
         -v polygon_seed_start_block="$POLYGON_SEED_START_BLOCK" \
+        -v bnb_chain_id="$BNB_CHAIN_ID" \
+        -v bnb_seed_start_block="$BNB_SEED_START_BLOCK" \
         -v gateway_replay_start="$GATEWAY_REPLAY_START" \
         <<SQL
       INSERT INTO public.host_listener_poller_state (chain_id, last_caught_up_block)
@@ -109,6 +117,12 @@ job:
 
       INSERT INTO public.host_listener_poller_state (chain_id, last_caught_up_block)
       VALUES (:polygon_chain_id, :polygon_seed_start_block)
+      ON CONFLICT (chain_id) DO UPDATE
+      SET last_caught_up_block = EXCLUDED.last_caught_up_block,
+          updated_at = NOW();
+
+      INSERT INTO public.host_listener_poller_state (chain_id, last_caught_up_block)
+      VALUES (:bnb_chain_id, :bnb_seed_start_block)
       ON CONFLICT (chain_id) DO UPDATE
       SET last_caught_up_block = EXCLUDED.last_caught_up_block,
           updated_at = NOW();
