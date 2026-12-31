@@ -1,4 +1,4 @@
-# NOTE: This job is meant to be run on a live Zama cluster (e.g. testnet,
+# NOTE: This job is meant to be run on a live Zama k8s cluster (e.g. testnet,
 # mainnet), where the database-credentials secret and network access to the
 # snapshot-restore RDS exist. Point DATABASE_HOST at a snapshot-restore
 # copy of the coprocessor DB — never at the live database itself.
@@ -42,9 +42,42 @@ initContainers:
         : "${PGPASSWORD:?PGPASSWORD must be set}"
         : "${HOST_CHAIN_ID:?HOST_CHAIN_ID must be set}"
         : "${POLYGON_CHAIN_ID:?POLYGON_CHAIN_ID must be set}"
+        : "${BNB_CHAIN_ID:?BNB_CHAIN_ID must be set}"
+        : "${LIVE_DATABASE_IDENTIFIER:?LIVE_DATABASE_IDENTIFIER must be set}"
 
         export PGSSLMODE="$DATABASE_SSLMODE"
         DATABASE_CONNECTION="host=$DATABASE_HOST port=$DATABASE_PORT user=$DATABASE_USERNAME dbname=$DATABASE_NAME sslmode=$DATABASE_SSLMODE"
+
+        # The RDS IAM cutover made coprocessor_user, which owns every table and
+        # the public schema, IAM-only, and took it away from the master login.
+        # Undo both on this copy only, so the master can alter and dump
+        # ciphertexts, keys and crs. Removing rds_iam comes first: a master
+        # that inherits it would become IAM-only too and could not log in
+        # again for pg_dump. On the live database this would lock every
+        # coprocessor workload out, so refuse it by name and by its sessions.
+        # On a copy taken before the cutover both statements are no-ops.
+        if [ "${DATABASE_HOST%%.*}" = "$LIVE_DATABASE_IDENTIFIER" ]; then
+          echo "DATABASE_HOST is the live database; point it at a snapshot-restore copy" >&2
+          exit 1
+        fi
+        echo "Restoring master access to coprocessor_user on $DATABASE_HOST..."
+        psql "$DATABASE_CONNECTION" -X -v ON_ERROR_STOP=1 <<'EOSQL'
+        BEGIN;
+          SET LOCAL lock_timeout = '3s';
+          DO $check$
+          BEGIN
+            -- The live workloads connect as coprocessor_user; a fresh copy has
+            -- no such session.
+            IF EXISTS (
+              SELECT 1 FROM pg_stat_activity WHERE usename = 'coprocessor_user'
+            ) THEN
+              RAISE EXCEPTION 'coprocessor_user has open sessions: this looks like the live database';
+            END IF;
+          END $check$;
+          REVOKE rds_iam FROM coprocessor_user;
+          GRANT coprocessor_user TO CURRENT_USER;
+        COMMIT;
+        EOSQL
 
         echo "Running pre-dump cleanup on $DATABASE_HOST..."
         psql "$DATABASE_CONNECTION" \
@@ -72,12 +105,13 @@ initContainers:
 
         echo ""
         echo "Block heights — record these in rds-coprocessor-db-bootstrap.yaml"
-        echo "(Ethereum height / gateway height / POLYGON_SEED_START_BLOCK):"
-        echo "Polygon uses the saved poller cursor directly (no +1)."
+        echo "(Ethereum height / gateway height / POLYGON_SEED_START_BLOCK / BNB_SEED_START_BLOCK):"
+        echo "Polygon and BNB use the saved poller cursors directly (no +1)."
         psql "$DATABASE_CONNECTION" \
           -v ON_ERROR_STOP=1 \
           -v host_chain_id="$HOST_CHAIN_ID" \
-          -v polygon_chain_id="$POLYGON_CHAIN_ID" <<'EOSQL'
+          -v polygon_chain_id="$POLYGON_CHAIN_ID" \
+          -v bnb_chain_id="$BNB_CHAIN_ID" <<'EOSQL'
 
         SELECT
           (
@@ -94,7 +128,12 @@ initContainers:
             SELECT last_caught_up_block
             FROM public.host_listener_poller_state
             WHERE chain_id = :'polygon_chain_id'
-          ) AS polygon_seed_start_block;
+          ) AS polygon_seed_start_block,
+          (
+            SELECT last_caught_up_block
+            FROM public.host_listener_poller_state
+            WHERE chain_id = :'bnb_chain_id'
+          ) AS bnb_seed_start_block;
 
         EOSQL
 
@@ -123,6 +162,10 @@ initContainers:
     env:
       - name: DATABASE_HOST
         value: "" # CHANGE ME: only use a snapshot-restore database
+      # The live RDS instance identifier (DATABASE_HOST up to the first dot).
+      # The job refuses to run against it.
+      - name: LIVE_DATABASE_IDENTIFIER
+        value: "" # CHANGE ME: e.g. zama-mainnet-coprocessor
       - name: DATABASE_PORT
         value: "5432"
       - name: DATABASE_NAME
@@ -133,6 +176,8 @@ initContainers:
         value: "" # CHANGE ME: Ethereum host-chain ID (for example, 11155111 or 1)
       - name: POLYGON_CHAIN_ID
         value: "" # CHANGE ME: Polygon chain ID (80002 for Amoy, 137 for mainnet)
+      - name: BNB_CHAIN_ID
+        value: "" # CHANGE ME: BNB chain ID (97 for BSC testnet, 56 for mainnet)
       - name: DATABASE_USERNAME
         valueFrom:
           secretKeyRef:
