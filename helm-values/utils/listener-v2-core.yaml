@@ -1,0 +1,52 @@
+# Review only. Layer a single network/chain core file on top of this file.
+image:
+  repository: hub.zama.org/ghcr/zama-ai/fhevm/listener/listener-core
+  tag: "DRAFT@sha256:REQUIRED"
+imagePullSecrets:
+  - name: registry-credentials
+serviceAccount:
+  create: true
+  name: listener-v2-core
+  automount: false
+podLabels:
+  network/listener-rds-client: "true"
+tolerations:
+  - key: karpenter.sh/nodepool
+    operator: Equal
+    value: zws-pool
+    effect: NoSchedule
+resources:
+  requests: {cpu: "1", memory: 1Gi}
+  limits: {cpu: "1", memory: 1Gi}
+metrics:
+  enabled: true
+  serviceMonitor:
+    enabled: true
+commonConfig:
+  database:
+    iam_auth:
+      enabled: false
+  broker:
+    broker_type: redis
+    ensure_publish: true
+    redis_max_stream_len: 1000000
+    iam_auth:
+      enabled: false
+  telemetry:
+    metrics_port: 9090
+# Use the native hostname, not the ExternalName alias, for verify-full.
+env:
+  - name: LISTENER_DATABASE_ENDPOINT
+    valueFrom:
+      configMapKeyRef: {name: listener-v2-endpoints, key: LISTENER_DATABASE_ENDPOINT}
+  - name: APP_DATABASE__DB_URL
+    value: "postgresql://listener_user@$(LISTENER_DATABASE_ENDPOINT)/listener?sslmode=verify-full"
+  - name: APP_DATABASE__DB_PASSWORD
+    valueFrom:
+      secretKeyRef: {name: listener-user-rds-credentials, key: password}
+  - name: PGSSLROOTCERT
+    valueFrom:
+      configMapKeyRef: {name: listener-v2-endpoints, key: rds-ca.pem}
+  - name: APP_BROKER__BROKER_URL
+    valueFrom:
+      secretKeyRef: {name: listener-v2-broker, key: broker-url}

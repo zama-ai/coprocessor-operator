@@ -1,0 +1,22 @@
+# Draft: layer over utils/listener-v2-consumer.yaml, not v1.
+commonConfig:
+  canonicalProtocolConfigChainId: "1"
+chains:
+  - name: bnb
+    chainId: "56"
+    kmsGenerationContractAddress: "0x0000000000000000000000000000000000000000"
+    aclContractAddressValueFrom:
+      configMapKeyRef: {name: bnb-sc-addresses, key: acl.address}
+    fhevmExecutorContractAddressValueFrom:
+      configMapKeyRef: {name: bnb-sc-addresses, key: fhevm_executor.address}
+    protocolConfigContractAddressValueFrom:
+      configMapKeyRef: {name: bnb-sc-addresses, key: protocol_config.address}
+    hostListenerConsumer:
+      enabled: true
+      serviceName: mainnet-host-listener-consumer-bnb
+      extraArgs:
+        - --confidential-bridge-address=$(CONFIDENTIAL_BRIDGE_ADDRESS)
+      env:
+        - name: CONFIDENTIAL_BRIDGE_ADDRESS
+          valueFrom:
+            configMapKeyRef: {name: bnb-sc-addresses, key: confidential_bridge.address}

@@ -1,0 +1,106 @@
+# Fresh, dedicated Listener RDS only. Render in coproc-admin; never use for rotation.
+fullnameOverride: listener-v2-bootstrap
+imagePullSecrets:
+  - name: registry-credentials
+serviceAccountName: db-admin
+podLabels:
+  network/listener-rds-client: "true"
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 10000
+  runAsGroup: 10001
+  fsGroup: 10001
+  seccompProfile: {type: RuntimeDefault}
+securityContext: &restricted
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities: {drop: [ALL]}
+tolerations:
+  - key: karpenter.sh/nodepool
+    operator: Equal
+    value: zws-pool
+    effect: NoSchedule
+volumes:
+  - name: credentials
+    emptyDir: {medium: Memory, sizeLimit: 1Mi}
+  - name: ca
+    configMap:
+      name: listener-v2-endpoints
+      items:
+        - {key: rds-ca.pem, path: rds-ca.pem}
+volumeMounts:
+  - {name: credentials, mountPath: /shared, readOnly: true}
+  - {name: ca, mountPath: /ca, readOnly: true}
+initContainers:
+  - name: fetch-listener-admin
+    image:
+      repository: hub.zama.org/zama-protocol/zama.ai/aws-cli
+      tag: "DRAFT@sha256:REQUIRED"
+    securityContext: *restricted
+    volumeMounts:
+      - {name: credentials, mountPath: /shared}
+    env:
+      - name: LISTENER_RDS_ADMIN_SECRET_ID
+        valueFrom:
+          configMapKeyRef: {name: db-admin-config, key: LISTENER_RDS_ADMIN_SECRET_ID}
+    command: [/bin/sh, -ec]
+    args:
+      - |
+        umask 077
+        aws secretsmanager get-secret-value --no-cli-pager \
+          --secret-id "${LISTENER_RDS_ADMIN_SECRET_ID:?}" \
+          --query SecretString --output text > /shared/admin.json
+image:
+  repository: hub.zama.org/zama-protocol/zama.ai/postgres
+  tag: "DRAFT@sha256:REQUIRED"
+env:
+  - name: LISTENER_DATABASE_ENDPOINT
+    valueFrom:
+      configMapKeyRef: {name: listener-v2-endpoints, key: LISTENER_DATABASE_ENDPOINT}
+  - name: LISTENER_PASSWORD
+    valueFrom:
+      secretKeyRef: {name: listener-user-rds-credentials, key: password}
+job:
+  enabled: true
+  ttlSecondsAfterFinished: 600
+  activeDeadlineSeconds: 180
+  backoffLimit: 1
+  restartPolicy: Never
+  command: [/bin/sh, -ec]
+  args:
+    - |
+      : "${LISTENER_DATABASE_ENDPOINT:?}" "${LISTENER_PASSWORD:?}"
+      export PGHOST="${LISTENER_DATABASE_ENDPOINT%:*}" PGPORT="${LISTENER_DATABASE_ENDPOINT##*:}"
+      case "$PGHOST" in ''|*[!A-Za-z0-9.-]*) exit 1 ;; esac
+      case "$PGPORT" in ''|*[!0-9]*) exit 1 ;; esac
+      [ "$PGHOST:$PGPORT" = "$LISTENER_DATABASE_ENDPOINT" ]
+      export PGDATABASE=listener PGSSLMODE=verify-full PGSSLROOTCERT=/ca/rds-ca.pem PGCONNECT_TIMEOUT=10
+      PGUSER=$(jq -er '.username | strings | select(length > 0)' /shared/admin.json)
+      PGPASSWORD=$(jq -er '.password | strings | select(length > 0)' /shared/admin.json)
+      export PGUSER PGPASSWORD
+      # psql reads two lines for \password; never pass a password via -v or SQL text.
+      [ "$(printf '%s' "$LISTENER_PASSWORD" | tr -d '\r\n')" = "$LISTENER_PASSWORD" ]
+      check() { psql -X -w -v ON_ERROR_STOP=1 -Atc "$1"; }
+      [ "$(check "SELECT current_database()='listener' AND current_setting('server_version_num')::int >= 160000
+        AND current_setting('password_encryption')='scram-sha-256' AND ssl
+        FROM pg_stat_ssl WHERE pid=pg_backend_pid()")" = t ]
+      exists=$(check "SELECT EXISTS (SELECT FROM pg_roles WHERE rolname='listener_user')")
+      if [ "$exists" = f ]; then
+        [ "$(check "SELECT NOT EXISTS (SELECT FROM pg_tables WHERE schemaname='public')")" = t ]
+        printf '%s\n%s\n' "$LISTENER_PASSWORD" "$LISTENER_PASSWORD" | \
+          psql -X -w -v ON_ERROR_STOP=1 -1 \
+            -c 'CREATE ROLE listener_user LOGIN' \
+            -c '\password listener_user' \
+            -c 'REVOKE CONNECT ON DATABASE listener FROM PUBLIC' \
+            -c 'REVOKE CREATE ON SCHEMA public FROM PUBLIC' \
+            -c 'GRANT CONNECT ON DATABASE listener TO listener_user' \
+            -c 'GRANT USAGE, CREATE ON SCHEMA public TO listener_user'
+      fi
+      # A retry checks the existing login. Never rotate or take over an existing role.
+      export PGUSER=listener_user PGPASSWORD="$LISTENER_PASSWORD"
+      [ "$(check "SELECT current_user='listener_user' AND NOT (rolsuper OR rolcreaterole OR rolcreatedb OR rolreplication OR rolbypassrls)
+        AND NOT EXISTS (SELECT FROM pg_auth_members WHERE member=pg_roles.oid)
+        AND NOT has_database_privilege(current_database(),'CREATE')
+        AND has_schema_privilege('public','USAGE') AND has_schema_privilege('public','CREATE')
+        FROM pg_roles WHERE rolname=current_user")" = t ]
+      echo 'Listener login and migration privileges verified'

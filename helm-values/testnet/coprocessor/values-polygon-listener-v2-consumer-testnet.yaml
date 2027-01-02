@@ -1,0 +1,25 @@
+# Draft: layer over utils/listener-v2-consumer.yaml, not v1.
+commonConfig:
+  canonicalProtocolConfigChainId: "11155111"
+chains:
+  - name: polygon
+    chainId: "80002"
+    kmsGenerationContractAddress: "0x0000000000000000000000000000000000000000"
+    aclContractAddressValueFrom:
+      configMapKeyRef: {name: polygon-sc-addresses, key: acl.address}
+    fhevmExecutorContractAddressValueFrom:
+      configMapKeyRef: {name: polygon-sc-addresses, key: fhevm_executor.address}
+    protocolConfigContractAddressValueFrom:
+      configMapKeyRef: {name: polygon-sc-addresses, key: protocol_config.address}
+    hostListenerConsumer:
+      enabled: true
+      serviceName: testnet-host-listener-consumer-polygon
+      extraArgs:
+        - --confidential-bridge-address=$(CONFIDENTIAL_BRIDGE_ADDRESS)
+      env:
+        - name: FHEVM_BRANCH_ACTIVATION_BLOCK
+          valueFrom:
+            configMapKeyRef: {name: coprocessor-config, key: POLYGON_FHEVM_BRANCH_ACTIVATION_BLOCK}
+        - name: CONFIDENTIAL_BRIDGE_ADDRESS
+          valueFrom:
+            configMapKeyRef: {name: polygon-sc-addresses, key: confidential_bridge.address}
